@@ -2,7 +2,7 @@
 #![no_main]
 
 use aya_ebpf::{
-    bindings::{TC_ACT_OK, TC_ACT_SHOT},
+    bindings::TC_ACT_SHOT,
     helpers::{bpf_ktime_get_ns, bpf_skb_load_bytes},
     macros::{classifier, map},
     maps::{Array, HashMap, LruHashMap},
@@ -12,6 +12,10 @@ use qos_common::{
     is_gaming_port, pkt_time_ns, ClientPolicy, ClientState, GlobalConfig, GlobalState,
     DEFAULT_BURST_HORIZON_NS, GAME_ACTIVE_WINDOW_NS, PRIO_BULK_LOW, PRIO_GAMING_VIP,
 };
+
+// Return TCX_NEXT (-1 == TC_ACT_UNSPEC) so co-resident TCX programs on br-lan
+// (e.g. uarf-ebpf) always execute regardless of attachment order.
+const TC_ACT_OK: i32 = -1;
 
 const ETH_HDR_LEN: usize = 14;
 const ETH_P_IP: u16 = 0x0800;
