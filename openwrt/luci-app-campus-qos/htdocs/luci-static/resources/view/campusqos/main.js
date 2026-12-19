@@ -227,6 +227,8 @@ return view.extend({
 		var self = this;
 
 		var statusPill = E('span', { 'class': 'cq-pill ok' }, [E('span', { 'class': 'cq-dot' }), E('span', {}, '加载中...')]);
+		var gradePill = E('span', { 'class': 'cq-pill ok' }, '评级 -');
+		var latPill = E('span', { 'class': 'cq-pill info' }, 'RTT - ms');
 		var gamePill = E('span', { 'class': 'cq-pill info' }, '电竞通道就绪');
 		var capPill = E('span', { 'class': 'cq-pill' }, '全局上限: 不限速');
 		var rttPill = E('span', { 'class': 'cq-pill info' }, 'RPC - ms');
@@ -271,6 +273,7 @@ return view.extend({
 		var kCl = mkKpi('活跃局域网终端', '#ec4899');
 
 		var chBw = this._makeChart('60 秒实时总带宽趋势 (下行 vs 上行)', '下行 ↓', '#10b981', '上行 ↑', '#3b82f6');
+		var chLat = this._makeChart('60 秒链路排队延迟趋势 (+ΔRTT ms)', '排队膨胀 +ΔRTT (ms)', '#06b6d4', '拥塞阈值线 (ms)', '#f59e0b');
 		var chGm = this._makeChart('60 秒电竞高优包 vs EDT 丢包趋势 (pps)', 'P0 游戏/语音 pps', '#8b5cf6', 'EDT 整形丢包 pps', '#ef4444');
 
 		// Priority tier stacked bar
@@ -407,11 +410,20 @@ return view.extend({
 			var pr = d.proto || {};
 			var tr = d.tiers || {};
 			var sz = d.pkt_sizes || {};
+			var lat = d.latency || {};
+			var ar = d.autorate || {};
 			var cls = d.clients || [];
 
 			// Top status strip
 			statusPill.className = 'cq-pill ' + (d.running ? 'ok' : 'warn');
 			statusPill.lastChild.textContent = d.running ? ('eBPF TCX 双向在线 · ' + (d.iface || 'br-lan')) : '引擎未运行';
+
+			var gr = lat.grade || 'N/A';
+			gradePill.className = 'cq-pill ' + (gr === 'A+' || gr === 'A' ? 'ok' : (gr === 'B' ? 'warn' : (gr === 'N/A' ? 'info' : 'bulk')));
+			gradePill.textContent = gr === 'A+' ? 'A+ 电竞零抖动' : (gr === 'A' ? 'A 流畅' : (gr === 'B' ? 'B 轻度排队' : (gr === 'N/A' ? '延迟探测中' : (gr + ' 链路拥塞'))));
+			latPill.textContent = (lat.samples > 0)
+				? ('RTT ' + Number(lat.cur_ms || 0).toFixed(1) + 'ms (基线 ' + Number(lat.base_ms || 0).toFixed(1) + ' · +Δ' + Number(lat.delta_ms || 0).toFixed(1) + 'ms · 抖动 ' + Number(lat.jitter_ms || 0).toFixed(1) + 'ms)')
+				: 'RTT 采样中...';
 
 			if (cfg.game_active) {
 				gamePill.className = 'cq-pill game';
@@ -421,8 +433,11 @@ return view.extend({
 				gamePill.textContent = cfg.game_prio ? '电竞 P0 通道待命中（常规满速）' : '电竞优先已关闭';
 			}
 
+			var arTag = ar.enabled
+				? ('AutoRate(' + (ar.state === 'backing_off' ? '拥塞降速' : (ar.state === 'probing_up' ? '顺畅提速' : '稳态')) + ', 调速 ' + (ar.adjustments || 0) + '次) ')
+				: '';
 			var capTxt = (cfg.dl_rate_bps > 0 || cfg.ul_rate_bps > 0)
-				? ('当前上限: ↓' + fmtRate(cfg.eff_dl_bps || cfg.dl_rate_bps) + ' / ↑' + fmtRate(cfg.eff_ul_bps || cfg.ul_rate_bps))
+				? (arTag + '上限: ↓' + fmtRate(cfg.eff_dl_bps || cfg.dl_rate_bps) + ' / ↑' + fmtRate(cfg.eff_ul_bps || cfg.ul_rate_bps))
 				: '全局上限: 监控模式（不限速）';
 			capPill.textContent = capTxt;
 			rttPill.textContent = 'RPC ' + (rtt > 0 ? rtt.toFixed(1) : '<1') + ' ms · 运行 ' + fmtDuration(d.uptime_s || 0);
@@ -467,22 +482,30 @@ return view.extend({
 
 			// 60s SVG Charts directly from qos-core backend ring buffer
 			var hist = d.history || [];
-			var dlArr = [], ulArr = [], gmArr = [], drArr = [];
-			var maxBw = 1000, maxGm = 10;
+			var dlArr = [], ulArr = [], gmArr = [], drArr = [], latArr = [], thrArr = [];
+			var thrMs = Number(ar.rtt_thresh_ms || 15);
+			var maxBw = 1000, maxGm = 10, maxLat = Math.max(20, thrMs * 1.4);
 			for (var h = 0; h < hist.length; h++) {
 				var pt = hist[h];
-				var dv = pt[0] || 0, uv = pt[1] || 0, gv = pt[2] || 0, rv = pt[3] || 0;
-				dlArr.push(dv); ulArr.push(uv); gmArr.push(gv); drArr.push(rv);
+				var dv = pt[0] || 0, uv = pt[1] || 0, gv = pt[2] || 0, rv = pt[3] || 0, lv = (pt[4] || 0) / 10.0;
+				dlArr.push(dv); ulArr.push(uv); gmArr.push(gv); drArr.push(rv); latArr.push(lv); thrArr.push(thrMs);
 				if (dv > maxBw) maxBw = dv;
 				if (uv > maxBw) maxBw = uv;
 				if (gv > maxGm) maxGm = gv;
 				if (rv > maxGm) maxGm = rv;
+				if (lv > maxLat) maxLat = lv;
 			}
 			var pDl = svgLinePts(dlArr, maxBw, 400, 112, 4);
 			var pUl = svgLinePts(ulArr, maxBw, 400, 112, 4);
 			chBw.l1.setAttribute('points', pDl); chBw.a1.setAttribute('points', svgAreaPts(pDl, 112, 4));
 			chBw.l2.setAttribute('points', pUl); chBw.a2.setAttribute('points', svgAreaPts(pUl, 112, 4));
 			chBw.peak.textContent = '窗口峰值: ' + fmtKbps(maxBw);
+
+			var pLat = svgLinePts(latArr, maxLat, 400, 112, 4);
+			var pThr = svgLinePts(thrArr, maxLat, 400, 112, 4);
+			chLat.l1.setAttribute('points', pLat); chLat.a1.setAttribute('points', svgAreaPts(pLat, 112, 4));
+			chLat.l2.setAttribute('points', pThr); chLat.a2.setAttribute('points', '');
+			chLat.peak.textContent = '当前 +Δ' + Number(lat.delta_ms || 0).toFixed(1) + 'ms · 阈值 ' + thrMs.toFixed(0) + 'ms';
 
 			var pGm = svgLinePts(gmArr, maxGm, 400, 112, 4);
 			var pDr = svgLinePts(drArr, maxGm, 400, 112, 4);
@@ -533,11 +556,11 @@ return view.extend({
 				E('div', { 'class': 'cq-ctrls' }, [intSel, pauseBtn])
 			]),
 			E('div', { 'class': 'cq-bar' }, [
-				E('div', { 'class': 'cq-btns' }, [statusPill, gamePill, capPill]),
+				E('div', { 'class': 'cq-btns' }, [statusPill, gradePill, latPill, gamePill, capPill]),
 				rttPill
 			]),
 			E('div', { 'class': 'cq-grid' }, [kDl.node, kUl.node, kGm.node, kDr.node, kPr.node, kCl.node]),
-			E('div', { 'class': 'cq-grid-2' }, [chBw.node, chGm.node]),
+			E('div', { 'class': 'cq-grid-2', 'style': 'grid-template-columns:repeat(auto-fit,minmax(280px,1fr));' }, [chBw.node, chLat.node, chGm.node]),
 			E('div', { 'class': 'cq-grid-2' }, [
 				E('div', { 'class': 'cq-card' }, [
 					E('div', { 'style': 'font-size:13px;font-weight:700;' }, '流量优先级分层占比（实时 eBPF 调度）'),
@@ -605,6 +628,22 @@ return view.extend({
 		o.datatype = 'range(0,50)'; o.default = '15';
 		o = s.option(form.Value, 'burst_ms', _('EDT 最大突发窗口 (毫秒)'));
 		o.datatype = 'range(5,200)'; o.default = '30';
+
+		o = s.option(form.Flag, 'autorate', _('启用 AutoRate 校园网波动自适应限速（延迟闭环 AIMD）'),
+			_('开启后自动根据多节点 RTT 排队膨胀 (+ΔRTT) 动态调整全局上下行上限：高峰拥塞立即退避压平游戏 Ping，空闲时平滑恢复满速。'));
+		o.rmempty = false;
+		o = s.option(form.Value, 'dl_min_mbps', _('AutoRate 保底最低下行 (Mbps)'));
+		o.datatype = 'ufloat'; o.default = '20'; o.depends('autorate', '1');
+		o = s.option(form.Value, 'dl_max_mbps', _('AutoRate 最高上限下行 (Mbps)'));
+		o.datatype = 'ufloat'; o.default = '500'; o.depends('autorate', '1');
+		o = s.option(form.Value, 'ul_min_mbps', _('AutoRate 保底最低上行 (Mbps)'));
+		o.datatype = 'ufloat'; o.default = '10'; o.depends('autorate', '1');
+		o = s.option(form.Value, 'ul_max_mbps', _('AutoRate 最高上限上行 (Mbps)'));
+		o.datatype = 'ufloat'; o.default = '100'; o.depends('autorate', '1');
+		o = s.option(form.Value, 'rtt_thresh_ms', _('拥塞判定延迟抬升阈值 (+ΔRTT ms，默认 15)'));
+		o.datatype = 'range(5,200)'; o.default = '15'; o.depends('autorate', '1');
+		o = s.option(form.Value, 'reflectors', _('延迟探测反射节点 IP（逗号分隔）'));
+		o.default = '223.5.5.5,119.29.29.29,114.114.114.114';
 
 		s = m.section(form.GridSection, 'client', _('持久化单设备流控规则（保存即热更新 BPF Map）'));
 		s.addremove = true;

@@ -10,6 +10,8 @@ use qos_common::{
     PRIO_GAMING_VIP,
 };
 
+use crate::autorate::{AutoRateStatus, LatencySnapshot};
+
 const HISTORY_CAP: usize = 60;
 
 #[derive(Clone, Copy)]
@@ -18,6 +20,7 @@ struct HistPoint {
     ul_kbps: u64,
     game_pps: u64,
     drop_pps: u64,
+    delta_rtt_x10: u64,
 }
 
 pub struct RateTracker {
@@ -50,7 +53,9 @@ impl RateTracker {
         gs: &GlobalState,
         policies: &HashMap<u32, ClientPolicy>,
         clients: &[(u32, ClientState)],
-    ) -> String {
+        lat: &LatencySnapshot,
+        ar: &AutoRateStatus,
+    ) -> (String, u64, u64) {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -101,6 +106,7 @@ impl RateTracker {
             ul_kbps: (ul_bps.saturating_mul(8)) / 1000,
             game_pps,
             drop_pps,
+            delta_rtt_x10: (lat.delta_ms.max(0.0) * 10.0).round() as u64,
         });
 
         let game_active = cfg.game_prio_enabled != 0
@@ -227,11 +233,32 @@ impl RateTracker {
             }
             let _ = write!(
                 out,
-                "[{},{},{},{}]",
-                pt.dl_kbps, pt.ul_kbps, pt.game_pps, pt.drop_pps
+                "[{},{},{},{},{}]",
+                pt.dl_kbps, pt.ul_kbps, pt.game_pps, pt.drop_pps, pt.delta_rtt_x10
             );
         }
-        out.push_str("],\"clients\":[");
+        let _ = write!(
+            out,
+            "],\"latency\":{{\"cur_ms\":{:.2},\"base_ms\":{:.2},\"delta_ms\":{:.2},\"jitter_ms\":{:.2},\"loss_pct\":{:.1},\"grade\":\"{}\",\"reflector\":\"{}\",\"samples\":{}}},\"autorate\":{{\"enabled\":{},\"state\":\"{}\",\"cur_dl_bps\":{},\"cur_ul_bps\":{},\"dl_min_bps\":{},\"dl_max_bps\":{},\"ul_min_bps\":{},\"ul_max_bps\":{},\"rtt_thresh_ms\":{:.1},\"adjustments\":{}}},\"clients\":[",
+            lat.cur_ms,
+            lat.base_ms,
+            lat.delta_ms,
+            lat.jitter_ms,
+            lat.loss_pct,
+            lat.grade,
+            lat.reflector,
+            lat.samples,
+            if ar.enabled { "true" } else { "false" },
+            ar.state,
+            ar.cur_dl_bps,
+            ar.cur_ul_bps,
+            ar.dl_min_bps,
+            ar.dl_max_bps,
+            ar.ul_min_bps,
+            ar.ul_max_bps,
+            ar.rtt_thresh_ms,
+            ar.adjustments,
+        );
 
         for (i, r) in rows.iter().take(64).enumerate() {
             if i > 0 {
@@ -267,7 +294,7 @@ impl RateTracker {
             );
         }
         out.push_str("]}\n");
-        out
+        (out, dl_bps, ul_bps)
     }
 }
 

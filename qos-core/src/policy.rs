@@ -8,9 +8,12 @@ use qos_common::{
     PRIO_GAMING_VIP, PRIO_NORMAL,
 };
 
+use crate::autorate::AutoRateConfig;
+
 #[derive(Clone, Debug, Default)]
 pub struct LoadedPolicy {
     pub global: GlobalConfig,
+    pub autorate: AutoRateConfig,
     pub clients: HashMap<u32, ClientPolicy>,
 }
 
@@ -45,6 +48,7 @@ pub fn kbps_bytes_to_bps(kb_per_sec: u64) -> u64 {
 pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
     let mut out = LoadedPolicy {
         global: GlobalConfig::default(),
+        autorate: AutoRateConfig::default(),
         clients: HashMap::new(),
     };
     for line in raw.lines() {
@@ -107,6 +111,43 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
                 "burst_ms" => {
                     let ms = val.parse::<u64>().unwrap_or(30).clamp(5, 200);
                     out.global.burst_horizon_ns = ms.saturating_mul(1_000_000);
+                }
+                "autorate" => out.autorate.enabled = val == "1" || val == "true",
+                "dl_min_mbps" => {
+                    let v = mbps_to_bps(val.parse::<f64>().unwrap_or(20.0));
+                    if v > 0 {
+                        out.autorate.dl_min_bps = v;
+                    }
+                }
+                "dl_max_mbps" => {
+                    let v = mbps_to_bps(val.parse::<f64>().unwrap_or(500.0));
+                    if v > 0 {
+                        out.autorate.dl_max_bps = v;
+                    }
+                }
+                "ul_min_mbps" => {
+                    let v = mbps_to_bps(val.parse::<f64>().unwrap_or(10.0));
+                    if v > 0 {
+                        out.autorate.ul_min_bps = v;
+                    }
+                }
+                "ul_max_mbps" => {
+                    let v = mbps_to_bps(val.parse::<f64>().unwrap_or(100.0));
+                    if v > 0 {
+                        out.autorate.ul_max_bps = v;
+                    }
+                }
+                "rtt_thresh_ms" => {
+                    out.autorate.rtt_thresh_ms = val.parse::<f64>().unwrap_or(15.0).clamp(5.0, 200.0);
+                }
+                "reflectors" => {
+                    let ips: Vec<Ipv4Addr> = val
+                        .split(|c: char| c == ',' || c.is_whitespace())
+                        .filter_map(|s| s.trim().parse::<Ipv4Addr>().ok())
+                        .collect();
+                    if !ips.is_empty() {
+                        out.autorate.reflectors = ips;
+                    }
                 }
                 _ => {}
             }

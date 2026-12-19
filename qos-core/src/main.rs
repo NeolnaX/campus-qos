@@ -1,3 +1,4 @@
+mod autorate;
 mod ebpf_loader;
 mod policy;
 mod stats_export;
@@ -5,9 +6,11 @@ mod stats_export;
 use std::env;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::autorate::{AutoRateController, LatencyProber};
 use crate::ebpf_loader::QosEbpfEngine;
 use crate::policy::{load_policy_file, LoadedPolicy};
 use crate::stats_export::{write_atomic, RateTracker};
@@ -69,10 +72,10 @@ fn parse_args() -> CliArgs {
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "qos-core: Zero-overhead Rust + Aya eBPF TCX QoS & Gaming Accelerator\n\
+                    "qos-core: Zero-overhead Rust + Aya eBPF TCX QoS, Gaming Accelerator & AutoRate\n\
                      Options:\n\
-                       --ebpf <PATH>              Path to compiled qos-ebpf ELF (default: /usr/lib/campus-qos/qos-ebpf)\n\
-                       --iface <IFACE>            LAN bridge interface to attach ingress+egress (default: br-lan)\n\
+                       --ebpf <PATH>              Path to compiled qos-ebpf ELF\n\
+                       --iface <IFACE>            LAN bridge interface (default: br-lan)\n\
                        --policy <PATH>            Policy file path, hot-reloaded on SIGHUP\n\
                        --stats-file <PATH|none>   Atomic JSON telemetry path in tmpfs\n\
                        --stats-interval-ms <MS>   Telemetry interval in ms (default: 1000)"
@@ -94,26 +97,38 @@ fn main() {
 
     let cli = parse_args();
     let started = Instant::now();
+    let probe_shutdown = Arc::new(AtomicBool::new(false));
 
     let mut cur_policy = load_policy_file(&cli.policy_path).unwrap_or_else(|e| {
         eprintln!("[qos-core] warning: {e}; starting with default monitoring policy");
         LoadedPolicy::default()
     });
 
+    let mut autorate = AutoRateController::new(cur_policy.autorate.clone());
+    if cur_policy.autorate.enabled {
+        let ar_st = autorate.status();
+        cur_policy.global.dl_rate_bps = ar_st.cur_dl_bps;
+        cur_policy.global.ul_rate_bps = ar_st.cur_ul_bps;
+    }
+
+    let prober = LatencyProber::start(cur_policy.autorate.reflectors.clone(), Arc::clone(&probe_shutdown));
+
     let mut engine = match QosEbpfEngine::load_and_attach(&cli.ebpf_obj, &cli.iface, &cur_policy) {
         Ok(eng) => {
             eprintln!(
-                "[qos-core] attached Aya eBPF TCX (ingress+egress) on {} (dl={} B/s, ul={} B/s, game_prio={}, clients={})",
+                "[qos-core] attached Aya eBPF TCX (ingress+egress) on {} (dl={} B/s, ul={} B/s, game_prio={}, autorate={}, clients={})",
                 eng.iface(),
                 cur_policy.global.dl_rate_bps,
                 cur_policy.global.ul_rate_bps,
                 cur_policy.global.game_prio_enabled,
+                cur_policy.autorate.enabled,
                 cur_policy.clients.len()
             );
             eng
         }
         Err(e) => {
             eprintln!("[qos-core] fatal: {e}");
+            probe_shutdown.store(true, Ordering::SeqCst);
             std::process::exit(1);
         }
     };
@@ -125,44 +140,64 @@ fn main() {
     while !SHUTDOWN.load(Ordering::Relaxed) {
         if RELOAD.swap(false, Ordering::SeqCst) {
             match load_policy_file(&cli.policy_path) {
-                Ok(new_pol) => match engine.apply_policy(&new_pol) {
-                    Ok(()) => {
-                        eprintln!(
-                            "[qos-core] hot-reloaded BPF maps (dl={} B/s, ul={} B/s, game_prio={}, clients={})",
-                            new_pol.global.dl_rate_bps,
-                            new_pol.global.ul_rate_bps,
-                            new_pol.global.game_prio_enabled,
-                            new_pol.clients.len()
-                        );
-                        cur_policy = new_pol;
+                Ok(mut new_pol) => {
+                    prober.update_reflectors(new_pol.autorate.reflectors.clone());
+                    autorate.reconfigure(new_pol.autorate.clone());
+                    if new_pol.autorate.enabled {
+                        let ar_st = autorate.status();
+                        new_pol.global.dl_rate_bps = ar_st.cur_dl_bps;
+                        new_pol.global.ul_rate_bps = ar_st.cur_ul_bps;
                     }
-                    Err(e) => eprintln!("[qos-core] hot-reload BPF apply failed: {e}"),
-                },
+                    match engine.apply_policy(&new_pol) {
+                        Ok(()) => {
+                            eprintln!(
+                                "[qos-core] hot-reloaded BPF maps (dl={} B/s, ul={} B/s, game_prio={}, autorate={}, clients={})",
+                                new_pol.global.dl_rate_bps,
+                                new_pol.global.ul_rate_bps,
+                                new_pol.global.game_prio_enabled,
+                                new_pol.autorate.enabled,
+                                new_pol.clients.len()
+                            );
+                            cur_policy = new_pol;
+                        }
+                        Err(e) => eprintln!("[qos-core] hot-reload BPF apply failed: {e}"),
+                    }
+                }
                 Err(e) => eprintln!("[qos-core] hot-reload policy read failed: {e}"),
             }
         }
 
-        if let Some(ref stats_path) = cli.stats_file {
-            if last_export.elapsed() >= interval {
-                let gs = engine.read_global_state();
-                let cs = engine.read_client_states();
-                let json = tracker.render_json(
-                    engine.iface(),
-                    started.elapsed().as_secs(),
-                    started.elapsed().as_secs_f64(),
-                    &cur_policy.global,
-                    &gs,
-                    &cur_policy.clients,
-                    &cs,
-                );
+        if last_export.elapsed() >= interval {
+            let gs = engine.read_global_state();
+            let cs = engine.read_client_states();
+            let lat = prober.snapshot();
+            let ar_before = autorate.status();
+            let (json, dl_bps, ul_bps) = tracker.render_json(
+                engine.iface(),
+                started.elapsed().as_secs(),
+                started.elapsed().as_secs_f64(),
+                &cur_policy.global,
+                &gs,
+                &cur_policy.clients,
+                &cs,
+                &lat,
+                &ar_before,
+            );
+            if let Some(ref stats_path) = cli.stats_file {
                 let _ = write_atomic(stats_path, &json);
-                last_export = Instant::now();
             }
+            if let Some((new_dl, new_ul)) = autorate.step(dl_bps, ul_bps, &lat) {
+                cur_policy.global.dl_rate_bps = new_dl;
+                cur_policy.global.ul_rate_bps = new_ul;
+                let _ = engine.update_global_cfg(cur_policy.global);
+            }
+            last_export = Instant::now();
         }
 
         thread::sleep(Duration::from_millis(100));
     }
 
+    probe_shutdown.store(true, Ordering::SeqCst);
     let gs = engine.read_global_state();
     eprintln!(
         "[qos-core] shutdown: rx={} B ({} pkts), tx={} B ({} pkts), game_pkts={}, dl_dropped={}, ul_dropped={}",

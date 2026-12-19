@@ -99,6 +99,18 @@ impl QosEbpfEngine {
         Ok(())
     }
 
+    pub fn update_global_cfg(&mut self, cfg: GlobalConfig) -> Result<(), String> {
+        let mut gmap: Array<_, GlobalConfig> = self
+            .bpf
+            .map_mut("GLOBAL_CFG")
+            .ok_or_else(|| "GLOBAL_CFG map missing".to_string())?
+            .try_into()
+            .map_err(|e| format!("GLOBAL_CFG cast failed: {e}"))?;
+        gmap.set(0, cfg, 0)
+            .map_err(|e| format!("GLOBAL_CFG set failed: {e}"))?;
+        Ok(())
+    }
+
     pub fn read_global_state(&self) -> GlobalState {
         if let Some(map) = self.bpf.map("GLOBAL_STATE") {
             if let Ok(arr) = Array::<_, GlobalState>::try_from(map) {
