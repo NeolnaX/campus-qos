@@ -45,7 +45,7 @@ jobs:
           shared-key: campus-qos-${{ env.EBPF_TOOLCHAIN }}
 
       - name: Run workspace unit tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Install prebuilt bpf-linker (${{ env.BPF_LINKER_VERSION }})
         run: |
@@ -113,13 +113,13 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
-          cargo build -p qos-core --release --target ${{ matrix.target }}
+          cargo build -p qos-core --release --locked --target ${{ matrix.target }}
           file target/${{ matrix.target }}/release/qos-core
           ls -lh target/${{ matrix.target }}/release/qos-core
 
       - name: Package release tarball
         run: |
-          VER="0.1.0-git.${GITHUB_SHA::7}"
+          VER="0.2.0-git.${GITHUB_SHA::7}"
           PKG_DIR="campus-qos-${VER}-${{ matrix.target }}"
           mkdir -p "${PKG_DIR}/openwrt"
           cp "target/${{ matrix.target }}/release/qos-core" "${PKG_DIR}/qos-core"

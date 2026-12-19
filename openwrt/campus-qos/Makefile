@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=campus-qos
-PKG_VERSION:=0.1.0
+PKG_VERSION:=0.2.0
 PKG_RELEASE:=1
 
 PKG_MAINTAINER:=NeolnaX
@@ -45,8 +45,7 @@ endef
 
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
-	$(CP) $(QOS_SRC_DIR)/Cargo.toml $(PKG_BUILD_DIR)/
-	[ -f $(QOS_SRC_DIR)/Cargo.lock ] && $(CP) $(QOS_SRC_DIR)/Cargo.lock $(PKG_BUILD_DIR)/ || true
+	$(CP) $(QOS_SRC_DIR)/Cargo.toml $(QOS_SRC_DIR)/Cargo.lock $(PKG_BUILD_DIR)/
 	$(CP) $(QOS_SRC_DIR)/qos-common $(QOS_SRC_DIR)/qos-core $(QOS_SRC_DIR)/xtask $(PKG_BUILD_DIR)/
 endef
 

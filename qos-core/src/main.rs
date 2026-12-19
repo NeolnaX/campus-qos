@@ -116,13 +116,15 @@ fn main() {
     let mut engine = match QosEbpfEngine::load_and_attach(&cli.ebpf_obj, &cli.iface, &cur_policy) {
         Ok(eng) => {
             eprintln!(
-                "[qos-core] attached Aya eBPF TCX (ingress+egress) on {} (dl={} B/s, ul={} B/s, game_prio={}, autorate={}, clients={})",
+                "[qos-core] attached Aya eBPF TCX (ingress+egress) on {} (dl={} B/s, ul={} B/s, game_prio={}, ecn={}, autorate={}, clients={}, custom_ports={})",
                 eng.iface(),
                 cur_policy.global.dl_rate_bps,
                 cur_policy.global.ul_rate_bps,
                 cur_policy.global.game_prio_enabled,
+                cur_policy.global.ecn_enabled,
                 cur_policy.autorate.enabled,
-                cur_policy.clients.len()
+                cur_policy.clients.len(),
+                cur_policy.custom_ports.len()
             );
             eng
         }
@@ -151,12 +153,14 @@ fn main() {
                     match engine.apply_policy(&new_pol) {
                         Ok(()) => {
                             eprintln!(
-                                "[qos-core] hot-reloaded BPF maps (dl={} B/s, ul={} B/s, game_prio={}, autorate={}, clients={})",
+                                "[qos-core] hot-reloaded BPF maps (dl={} B/s, ul={} B/s, game_prio={}, ecn={}, autorate={}, clients={}, custom_ports={})",
                                 new_pol.global.dl_rate_bps,
                                 new_pol.global.ul_rate_bps,
                                 new_pol.global.game_prio_enabled,
+                                new_pol.global.ecn_enabled,
                                 new_pol.autorate.enabled,
-                                new_pol.clients.len()
+                                new_pol.clients.len(),
+                                new_pol.custom_ports.len()
                             );
                             cur_policy = new_pol;
                         }

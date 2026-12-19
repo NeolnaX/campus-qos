@@ -52,9 +52,25 @@ qos_generate_policy() {
 
 	network_flush_cache
 	network_get_ipaddr lan_ip lan
-	[ -n "$lan_ip" ] || lan_ip="$(uci -q get network.lan.ipaddr || echo 192.168.100.1)"
-	network_get_subnet lan_subnet lan
-	lan_mask="$(uci -q get network.lan.netmask || echo 255.255.255.0)"
+	[ -n "$lan_ip" ] || lan_ip="$(uci -q get network.lan.ipaddr | cut -d/ -f1)"
+	[ -n "$lan_ip" ] || lan_ip="192.168.100.1"
+	lan_mask="$(uci -q get network.lan.netmask || true)"
+	if [ -z "$lan_mask" ]; then
+		local lan_subnet="" prefix=""
+		network_get_subnet lan_subnet lan
+		prefix="${lan_subnet#*/}"
+		case "$prefix" in
+			8)  lan_mask="255.0.0.0" ;;
+			16) lan_mask="255.255.0.0" ;;
+			20) lan_mask="255.255.240.0" ;;
+			22) lan_mask="255.255.252.0" ;;
+			23) lan_mask="255.255.254.0" ;;
+			24) lan_mask="255.255.255.0" ;;
+			25) lan_mask="255.255.255.128" ;;
+			26) lan_mask="255.255.255.192" ;;
+			*)  lan_mask="255.255.255.0" ;;
+		esac
+	fi
 
 	mkdir -p "$QOS_DIR"
 	{

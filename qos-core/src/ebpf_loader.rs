@@ -166,6 +166,8 @@ impl QosEbpfEngine {
                         agg.ipv6_pkts = agg.ipv6_pkts.saturating_add(s.ipv6_pkts);
                         agg.p0_bytes = agg.p0_bytes.saturating_add(s.p0_bytes);
                         agg.p0_pkts = agg.p0_pkts.saturating_add(s.p0_pkts);
+                        agg.media_bytes = agg.media_bytes.saturating_add(s.media_bytes);
+                        agg.media_pkts = agg.media_pkts.saturating_add(s.media_pkts);
                         agg.p1_bytes = agg.p1_bytes.saturating_add(s.p1_bytes);
                         agg.p1_pkts = agg.p1_pkts.saturating_add(s.p1_pkts);
                         agg.p2_bytes = agg.p2_bytes.saturating_add(s.p2_bytes);

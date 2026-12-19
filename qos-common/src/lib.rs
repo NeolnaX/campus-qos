@@ -4,6 +4,10 @@ pub const PRIO_NORMAL: u32 = 0;
 pub const PRIO_GAMING_VIP: u32 = 1;
 pub const PRIO_BULK_LOW: u32 = 2;
 
+/// Orthogonal skb->mark bit set by CampusGuard nftables (`@live_cdn_ips`) for live-streaming CDN protection.
+/// Bit 24 never overlaps dual-WAN policy routing (`0xf0000000`) or UARF fast-path marks (`0x000fffff`).
+pub const SKB_MARK_MEDIA_LIVE: u32 = 0x0100_0000;
+
 pub const DEFAULT_BURST_HORIZON_NS: u64 = 30_000_000; // 30 ms max EDT horizon
 pub const DEFAULT_GAME_RESERVE_PCT: u32 = 15; // 15% bulk headroom when gaming active
 pub const GAME_ACTIVE_WINDOW_NS: u64 = 3_000_000_000; // 3 s hold window after last game pkt
@@ -111,9 +115,11 @@ pub struct GlobalState {
     pub icmp_pkts: u64,
     pub ipv6_bytes: u64,
     pub ipv6_pkts: u64,
-    // Priority tier breakdown (P0 gaming/voice/ack, P1 normal, P2 low-prio bulk)
+    // Priority tier breakdown (P0 gaming/voice/ack, P1-media live stream, P1 normal, P2 low-prio bulk)
     pub p0_bytes: u64,
     pub p0_pkts: u64,
+    pub media_bytes: u64,
+    pub media_pkts: u64,
     pub p1_bytes: u64,
     pub p1_pkts: u64,
     pub p2_bytes: u64,

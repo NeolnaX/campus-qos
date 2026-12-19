@@ -11,7 +11,7 @@ use aya_ebpf::{
 use qos_common::{
     custom_port_key, is_gaming_port, pkt_time_ns, ClientPolicy, ClientState, GlobalClock,
     GlobalConfig, GlobalState, DEFAULT_BURST_HORIZON_NS, GAME_ACTIVE_WINDOW_NS, PRIO_BULK_LOW,
-    PRIO_GAMING_VIP,
+    PRIO_GAMING_VIP, SKB_MARK_MEDIA_LIVE,
 };
 
 // Return TCX_NEXT (-1 == TC_ACT_UNSPEC) so co-resident TCX programs on br-lan
@@ -263,6 +263,7 @@ fn handle_ipv6(ctx: &TcContext, cfg: GlobalConfig, is_download: bool) -> i32 {
     };
 
     let is_p0 = cfg.game_prio_enabled != 0 && classify_p0(proto, ip_equiv_len, sport, dport, 0);
+    let is_media = !is_p0 && ((unsafe { (*ctx.skb.skb).mark } & SKB_MARK_MEDIA_LIVE) != 0);
     let is_pure_tcp_ack = proto == IPPROTO_TCP && payload_len <= 32;
 
     unsafe {
@@ -305,6 +306,11 @@ fn handle_ipv6(ctx: &TcContext, cfg: GlobalConfig, is_download: bool) -> i32 {
                 (*clk_ptr).last_game_ns = now;
             }
             return TC_ACT_OK;
+        } else if is_media {
+            (*gs_ptr).media_pkts += 1;
+            (*gs_ptr).media_bytes += pkt_len;
+            (*gs_ptr).p1_pkts += 1;
+            (*gs_ptr).p1_bytes += pkt_len;
         } else {
             (*gs_ptr).p1_pkts += 1;
             (*gs_ptr).p1_bytes += pkt_len;
@@ -321,7 +327,7 @@ fn handle_ipv6(ctx: &TcContext, cfg: GlobalConfig, is_download: bool) -> i32 {
         let game_active = cfg.game_prio_enabled != 0
             && last_game > 0
             && now.saturating_sub(last_game) < GAME_ACTIVE_WINDOW_NS;
-        if game_active {
+        if game_active && !is_media {
             let reserve = if cfg.game_reserve_pct > 50 {
                 50
             } else {
@@ -333,6 +339,11 @@ fn handle_ipv6(ctx: &TcContext, cfg: GlobalConfig, is_download: bool) -> i32 {
                 global_rate = 125_000;
             }
         }
+        let eff_horizon = if is_media {
+            cfg.burst_horizon_ns.saturating_mul(2)
+        } else {
+            cfg.burst_horizon_ns
+        };
         let verdict = unsafe {
             if is_download {
                 edt_check_and_advance(
@@ -340,7 +351,7 @@ fn handle_ipv6(ctx: &TcContext, cfg: GlobalConfig, is_download: bool) -> i32 {
                     now,
                     pkt_len,
                     global_rate,
-                    cfg.burst_horizon_ns,
+                    eff_horizon,
                 )
             } else {
                 edt_check_and_advance(
@@ -348,7 +359,7 @@ fn handle_ipv6(ctx: &TcContext, cfg: GlobalConfig, is_download: bool) -> i32 {
                     now,
                     pkt_len,
                     global_rate,
-                    cfg.burst_horizon_ns,
+                    eff_horizon,
                 )
             }
         };
@@ -470,6 +481,7 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
     let policy = unsafe { CLIENT_POLICY.get(&client_ip).copied() }.unwrap_or_default();
     let is_p0 = cfg.game_prio_enabled != 0
         && classify_p0(proto, ip_len, sport, dport, policy.priority);
+    let is_media = !is_p0 && ((unsafe { (*ctx.skb.skb).mark } & SKB_MARK_MEDIA_LIVE) != 0);
     let is_pure_tcp_ack = proto == IPPROTO_TCP && ip_len <= 72;
 
     let cs_ptr = match CLIENT_STATE.get_ptr_mut(&client_ip) {
@@ -539,6 +551,11 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
                 (*gs_ptr).total_game_bytes += pkt_len;
                 (*clk_ptr).last_game_ns = now;
             }
+        } else if is_media {
+            (*gs_ptr).media_pkts += 1;
+            (*gs_ptr).media_bytes += pkt_len;
+            (*gs_ptr).p1_pkts += 1;
+            (*gs_ptr).p1_bytes += pkt_len;
         } else if policy.priority == PRIO_BULK_LOW {
             (*gs_ptr).p2_pkts += 1;
             (*gs_ptr).p2_bytes += pkt_len;
@@ -605,7 +622,8 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
         return TC_ACT_OK;
     }
 
-    // 3. Global anti-Bufferbloat ceiling with automatic gaming headroom reservation & ECN.
+    // 3. Global anti-Bufferbloat ceiling with automatic gaming headroom reservation,
+    //    P1-Media live-streaming burst protection (2x horizon), and ECN early marking.
     let mut global_rate = if is_download {
         cfg.dl_rate_bps
     } else {
@@ -616,7 +634,10 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
         let game_active = cfg.game_prio_enabled != 0
             && last_game > 0
             && now.saturating_sub(last_game) < GAME_ACTIVE_WINDOW_NS;
-        if game_active {
+        if is_media {
+            // Live-streaming flows stay outside P0 (zero game micro-jitter) while avoiding
+            // bulk rate-squeezes and enjoying 2x EDT horizon so elephant downloads absorb drops first.
+        } else if game_active {
             let reserve = if cfg.game_reserve_pct > 50 {
                 50
             } else {
@@ -636,6 +657,11 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
             global_rate = (global_rate * 80) / 100;
         }
 
+        let eff_horizon = if is_media {
+            cfg.burst_horizon_ns.saturating_mul(2)
+        } else {
+            cfg.burst_horizon_ns
+        };
         let verdict = unsafe {
             if is_download {
                 edt_check_and_advance(
@@ -643,7 +669,7 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
                     now,
                     pkt_len,
                     global_rate,
-                    cfg.burst_horizon_ns,
+                    eff_horizon,
                 )
             } else {
                 edt_check_and_advance(
@@ -651,7 +677,7 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
                     now,
                     pkt_len,
                     global_rate,
-                    cfg.burst_horizon_ns,
+                    eff_horizon,
                 )
             }
         };

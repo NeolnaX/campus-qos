@@ -276,11 +276,13 @@ return view.extend({
 		var chLat = this._makeChart('60 秒链路排队延迟趋势 (+ΔRTT ms)', '排队膨胀 +ΔRTT (ms)', '#06b6d4', '拥塞阈值线 (ms)', '#f59e0b');
 		var chGm = this._makeChart('60 秒电竞高优包 vs EDT 丢包趋势 (pps)', 'P0 游戏/语音 pps', '#8b5cf6', 'EDT 整形丢包 pps', '#ef4444');
 
-		// Priority tier stacked bar
+		// Priority tier stacked bar (P0 gaming/ACK, P1-Media live stream, P1 normal, P2 bulk)
 		var tSeg0 = E('div', { 'class': 'cq-seg', 'style': 'background:#8b5cf6;width:0%' });
+		var tSegM = E('div', { 'class': 'cq-seg', 'style': 'background:#14b8a6;width:0%' });
 		var tSeg1 = E('div', { 'class': 'cq-seg', 'style': 'background:#3b82f6;width:0%' });
 		var tSeg2 = E('div', { 'class': 'cq-seg', 'style': 'background:#f59e0b;width:0%' });
 		var tLeg0 = E('span', {}, 'P0 电竞/ACK 0%');
+		var tLegM = E('span', {}, 'P1-Media 直播护航 0%');
 		var tLeg1 = E('span', {}, 'P1 标准交互 0%');
 		var tLeg2 = E('span', {}, 'P2 限权大象流 0%');
 
@@ -514,15 +516,20 @@ return view.extend({
 			chGm.l2.setAttribute('points', pDr); chGm.a2.setAttribute('points', svgAreaPts(pDr, 112, 4));
 			chGm.peak.textContent = '窗口峰值: ' + fmtNum(maxGm) + ' pps';
 
-			// Priority tier distribution bar (by packets)
-			var p0p = Number(tr.p0_pkts) || 0, p1p = Number(tr.p1_pkts) || 0, p2p = Number(tr.p2_pkts) || 0;
-			var tDen = (p0p + p1p + p2p) || 1;
-			var r0 = p0p * 100 / tDen, r1 = p1p * 100 / tDen, r2 = p2p * 100 / tDen;
+			// Priority tier distribution bar (by packets; media_pkts is a protected subset of p1_pkts)
+			var p0p = Number(tr.p0_pkts) || 0, mp = Number(tr.media_pkts) || 0;
+			var p1Raw = Number(tr.p1_pkts) || 0, p1p = Math.max(0, p1Raw - mp), p2p = Number(tr.p2_pkts) || 0;
+			var p1BytesRaw = Number(tr.p1_bytes) || 0, mBytes = Number(tr.media_bytes) || 0;
+			var p1Bytes = Math.max(0, p1BytesRaw - mBytes);
+			var tDen = (p0p + mp + p1p + p2p) || 1;
+			var r0 = p0p * 100 / tDen, rm = mp * 100 / tDen, r1 = p1p * 100 / tDen, r2 = p2p * 100 / tDen;
 			tSeg0.style.width = r0.toFixed(1) + '%';
+			tSegM.style.width = rm.toFixed(1) + '%';
 			tSeg1.style.width = r1.toFixed(1) + '%';
 			tSeg2.style.width = r2.toFixed(1) + '%';
 			tLeg0.textContent = 'P0 电竞/ACK ' + r0.toFixed(1) + '% (' + fmtBytes(tr.p0_bytes) + ')';
-			tLeg1.textContent = 'P1 标准交互 ' + r1.toFixed(1) + '% (' + fmtBytes(tr.p1_bytes) + ')';
+			tLegM.textContent = 'P1-Media 直播护航 ' + rm.toFixed(1) + '% (' + fmtBytes(mBytes) + ')';
+			tLeg1.textContent = 'P1 标准交互 ' + r1.toFixed(1) + '% (' + fmtBytes(p1Bytes) + ')';
 			tLeg2.textContent = 'P2 限权大象流 ' + r2.toFixed(1) + '% (' + fmtBytes(tr.p2_bytes) + ')';
 
 			// Packet size histogram bar
@@ -565,9 +572,10 @@ return view.extend({
 			E('div', { 'class': 'cq-grid-2' }, [
 				E('div', { 'class': 'cq-card' }, [
 					E('div', { 'style': 'font-size:13px;font-weight:700;' }, '流量优先级分层占比（实时 eBPF 调度）'),
-					E('div', { 'class': 'cq-stack' }, [tSeg0, tSeg1, tSeg2]),
+					E('div', { 'class': 'cq-stack' }, [tSeg0, tSegM, tSeg1, tSeg2]),
 					E('div', { 'class': 'cq-leg' }, [
 						E('span', { 'class': 'cq-leg-i' }, [E('span', { 'class': 'cq-sw', 'style': 'background:#8b5cf6' }), tLeg0]),
+						E('span', { 'class': 'cq-leg-i' }, [E('span', { 'class': 'cq-sw', 'style': 'background:#14b8a6' }), tLegM]),
 						E('span', { 'class': 'cq-leg-i' }, [E('span', { 'class': 'cq-sw', 'style': 'background:#3b82f6' }), tLeg1]),
 						E('span', { 'class': 'cq-leg-i' }, [E('span', { 'class': 'cq-sw', 'style': 'background:#f59e0b' }), tLeg2])
 					])
