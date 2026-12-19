@@ -1,0 +1,150 @@
+#![no_std]
+
+pub const PRIO_NORMAL: u32 = 0;
+pub const PRIO_GAMING_VIP: u32 = 1;
+pub const PRIO_BULK_LOW: u32 = 2;
+
+pub const DEFAULT_BURST_HORIZON_NS: u64 = 30_000_000; // 30 ms max EDT horizon
+pub const DEFAULT_GAME_RESERVE_PCT: u32 = 15; // 15% bulk headroom when gaming active
+pub const GAME_ACTIVE_WINDOW_NS: u64 = 3_000_000_000; // 3 s hold window after last game pkt
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalConfig {
+    pub enabled: u32,
+    pub lan_ip_be: u32,
+    pub lan_mask_be: u32,
+    pub game_prio_enabled: u32,
+    pub game_reserve_pct: u32,
+    pub _pad: u32,
+    /// Global download cap in bytes/sec (0 = unlimited).
+    pub dl_rate_bps: u64,
+    /// Global upload cap in bytes/sec (0 = unlimited).
+    pub ul_rate_bps: u64,
+    /// Max virtual-clock horizon in nanoseconds before dropping excess bulk packets.
+    pub burst_horizon_ns: u64,
+}
+
+impl Default for GlobalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: 1,
+            lan_ip_be: 0,
+            lan_mask_be: 0,
+            game_prio_enabled: 1,
+            game_reserve_pct: DEFAULT_GAME_RESERVE_PCT,
+            _pad: 0,
+            dl_rate_bps: 0,
+            ul_rate_bps: 0,
+            burst_horizon_ns: DEFAULT_BURST_HORIZON_NS,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClientPolicy {
+    /// Per-IP download cap in bytes/sec (0 = unlimited).
+    pub dl_rate_bps: u64,
+    /// Per-IP upload cap in bytes/sec (0 = unlimited).
+    pub ul_rate_bps: u64,
+    /// 0 = normal, 1 = gaming VIP (P0 fast-lane), 2 = bulk low priority.
+    pub priority: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClientState {
+    pub dl_last_ns: u64,
+    pub ul_last_ns: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_pkts: u64,
+    pub tx_pkts: u64,
+    pub dl_dropped: u64,
+    pub ul_dropped: u64,
+    pub game_pkts: u64,
+    pub last_seen_ns: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlobalState {
+    pub dl_last_ns: u64,
+    pub ul_last_ns: u64,
+    pub last_game_ns: u64,
+    pub total_rx_bytes: u64,
+    pub total_tx_bytes: u64,
+    pub total_rx_pkts: u64,
+    pub total_tx_pkts: u64,
+    pub total_game_pkts: u64,
+    pub total_dl_dropped: u64,
+    pub total_ul_dropped: u64,
+    pub total_bypassed_local: u64,
+}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for GlobalConfig {}
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for ClientPolicy {}
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for ClientState {}
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for GlobalState {}
+
+/// Computes virtual serialization time in nanoseconds for `pkt_len` bytes at `rate_bps` bytes/sec.
+#[inline(always)]
+pub fn pkt_time_ns(pkt_len: u64, rate_bps: u64) -> u64 {
+    if rate_bps == 0 {
+        return 0;
+    }
+    let clamped = if pkt_len > 65535 { 65535 } else { pkt_len };
+    (clamped * 1_000_000_000u64) / rate_bps
+}
+
+/// Checks if a UDP or TCP port belongs to common competitive gaming / voice traffic.
+#[inline(always)]
+pub fn is_gaming_port(proto: u8, port: u16) -> bool {
+    if proto == 17 {
+        // DNS, STUN/Voice, Valve SDR/Steam/Deadlock/CS2, Riot/Valorant/LoL, Vivox, ACE/Mobile
+        port == 53
+            || (port >= 3478 && port <= 3479)
+            || (port >= 5000 && port <= 5500)
+            || (port >= 7000 && port <= 9000)
+            || (port >= 10000 && port <= 10100)
+            || (port >= 27000 && port <= 27200)
+    } else if proto == 6 {
+        // Riot/Valorant XMPP & Auth, Tencent ACE/WeGame control
+        port == 2099
+            || port == 5222
+            || port == 5223
+            || (port >= 8393 && port <= 8400)
+            || port == 10012
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkt_time_ns_math_is_accurate() {
+        // 1500 bytes at 10 MB/s (10_000_000 B/s) => 150_000 ns (150 us)
+        assert_eq!(pkt_time_ns(1500, 10_000_000), 150_000);
+        assert_eq!(pkt_time_ns(1500, 0), 0);
+    }
+
+    #[test]
+    fn gaming_port_classifier_matches_valorant_deadlock_and_dns() {
+        assert!(is_gaming_port(17, 27032)); // Deadlock / Valve SDR
+        assert!(is_gaming_port(17, 7500));  // Valorant game server
+        assert!(is_gaming_port(17, 53));    // DNS
+        assert!(is_gaming_port(6, 5223));   // Riot XMPP
+        assert!(is_gaming_port(6, 10012));  // Tencent ACE
+        assert!(!is_gaming_port(6, 443));
+        assert!(!is_gaming_port(6, 80));
+    }
+}

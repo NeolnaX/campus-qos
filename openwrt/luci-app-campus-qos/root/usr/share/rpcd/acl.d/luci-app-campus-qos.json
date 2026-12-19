@@ -1,0 +1,17 @@
+{
+  "luci-app-campus-qos": {
+    "description": "Grant UCI and ubus RPC access for CampusQoS",
+    "read": {
+      "uci": [ "campusqos" ],
+      "ubus": {
+        "luci.campusqos": [ "stats" ]
+      }
+    },
+    "write": {
+      "uci": [ "campusqos" ],
+      "ubus": {
+        "luci.campusqos": [ "set_client", "reload" ]
+      }
+    }
+  }
+}

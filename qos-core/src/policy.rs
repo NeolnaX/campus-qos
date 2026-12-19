@@ -1,0 +1,164 @@
+use std::collections::HashMap;
+use std::fs;
+use std::net::Ipv4Addr;
+use std::path::Path;
+
+use qos_common::{
+    ClientPolicy, GlobalConfig, DEFAULT_BURST_HORIZON_NS, DEFAULT_GAME_RESERVE_PCT, PRIO_BULK_LOW,
+    PRIO_GAMING_VIP, PRIO_NORMAL,
+};
+
+#[derive(Clone, Debug, Default)]
+pub struct LoadedPolicy {
+    pub global: GlobalConfig,
+    pub clients: HashMap<u32, ClientPolicy>,
+}
+
+/// Converts megabits/sec (Mbps) to bytes/sec.
+pub fn mbps_to_bps(mbps: f64) -> u64 {
+    if mbps <= 0.0 || !mbps.is_finite() {
+        return 0;
+    }
+    ((mbps * 1_000_000.0) / 8.0) as u64
+}
+
+/// Converts kilobytes/sec (KB/s) to bytes/sec.
+pub fn kbps_bytes_to_bps(kb_per_sec: u64) -> u64 {
+    kb_per_sec.saturating_mul(1000)
+}
+
+/// Parses a simple line-oriented policy file (`/tmp/campus-qos/policy.conf`):
+///
+/// ```text
+/// enabled=1
+/// lan_ip=192.168.100.1
+/// lan_mask=255.255.255.0
+/// dl_mbps=500
+/// ul_mbps=100
+/// game_prio=1
+/// game_reserve_pct=15
+/// burst_ms=30
+/// client 192.168.100.203 0 0 gaming
+/// client 192.168.100.208 20000 5000 bulk
+/// ```
+/// (client download/upload caps are in KB/s; 0 = unlimited)
+pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
+    let mut out = LoadedPolicy {
+        global: GlobalConfig::default(),
+        clients: HashMap::new(),
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("client ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 3 {
+                if let Ok(ip) = parts[0].parse::<Ipv4Addr>() {
+                    let dl_kbps: u64 = parts[1].parse().unwrap_or(0);
+                    let ul_kbps: u64 = parts[2].parse().unwrap_or(0);
+                    let prio = match parts.get(3).copied().unwrap_or("normal") {
+                        "gaming" | "vip" | "high" | "1" => PRIO_GAMING_VIP,
+                        "bulk" | "low" | "2" => PRIO_BULK_LOW,
+                        _ => PRIO_NORMAL,
+                    };
+                    out.clients.insert(
+                        u32::from(ip),
+                        ClientPolicy {
+                            dl_rate_bps: kbps_bytes_to_bps(dl_kbps),
+                            ul_rate_bps: kbps_bytes_to_bps(ul_kbps),
+                            priority: prio,
+                            flags: 0,
+                        },
+                    );
+                }
+            }
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "enabled" => out.global.enabled = if val == "0" { 0 } else { 1 },
+                "lan_ip" => {
+                    if let Ok(ip) = val.parse::<Ipv4Addr>() {
+                        out.global.lan_ip_be = u32::from(ip);
+                    }
+                }
+                "lan_mask" => {
+                    if let Ok(ip) = val.parse::<Ipv4Addr>() {
+                        out.global.lan_mask_be = u32::from(ip);
+                    }
+                }
+                "dl_mbps" => {
+                    out.global.dl_rate_bps = mbps_to_bps(val.parse::<f64>().unwrap_or(0.0));
+                }
+                "ul_mbps" => {
+                    out.global.ul_rate_bps = mbps_to_bps(val.parse::<f64>().unwrap_or(0.0));
+                }
+                "game_prio" => out.global.game_prio_enabled = if val == "0" { 0 } else { 1 },
+                "game_reserve_pct" => {
+                    out.global.game_reserve_pct = val
+                        .parse::<u32>()
+                        .unwrap_or(DEFAULT_GAME_RESERVE_PCT)
+                        .min(50);
+                }
+                "burst_ms" => {
+                    let ms = val.parse::<u64>().unwrap_or(30).clamp(5, 200);
+                    out.global.burst_horizon_ns = ms.saturating_mul(1_000_000);
+                }
+                _ => {}
+            }
+        }
+    }
+    if out.global.burst_horizon_ns == 0 {
+        out.global.burst_horizon_ns = DEFAULT_BURST_HORIZON_NS;
+    }
+    out
+}
+
+pub fn load_policy_file(path: &Path) -> Result<LoadedPolicy, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read policy {}: {e}", path.display()))?;
+    Ok(parse_policy_str(&raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_global_and_per_client_policy() {
+        let txt = "
+# CampusQoS policy
+enabled=1
+lan_ip=192.168.100.1
+lan_mask=255.255.255.0
+dl_mbps=500
+ul_mbps=100
+game_prio=1
+game_reserve_pct=20
+burst_ms=25
+client 192.168.100.203 0 0 gaming
+client 192.168.100.208 20000 5000 bulk
+";
+        let pol = parse_policy_str(txt);
+        assert_eq!(pol.global.enabled, 1);
+        assert_eq!(pol.global.lan_ip_be, u32::from(Ipv4Addr::new(192, 168, 100, 1)));
+        assert_eq!(pol.global.dl_rate_bps, 62_500_000);
+        assert_eq!(pol.global.ul_rate_bps, 12_500_000);
+        assert_eq!(pol.global.game_reserve_pct, 20);
+        assert_eq!(pol.global.burst_horizon_ns, 25_000_000);
+        assert_eq!(pol.clients.len(), 2);
+
+        let pc = pol.clients[&u32::from(Ipv4Addr::new(192, 168, 100, 203))];
+        assert_eq!(pc.priority, PRIO_GAMING_VIP);
+        assert_eq!(pc.dl_rate_bps, 0);
+
+        let mb = pol.clients[&u32::from(Ipv4Addr::new(192, 168, 100, 208))];
+        assert_eq!(mb.priority, PRIO_BULK_LOW);
+        assert_eq!(mb.dl_rate_bps, 20_000_000);
+        assert_eq!(mb.ul_rate_bps, 5_000_000);
+    }
+}

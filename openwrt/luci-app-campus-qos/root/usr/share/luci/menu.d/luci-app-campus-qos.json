@@ -1,0 +1,14 @@
+{
+  "admin/services/campusqos": {
+    "title": "CampusQoS 电竞加速",
+    "order": 22,
+    "action": {
+      "type": "view",
+      "path": "campusqos/main"
+    },
+    "depends": {
+      "acl": [ "luci-app-campus-qos" ],
+      "uci": { "campusqos": true }
+    }
+  }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "qos-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aya = "0.13"
+libc = "0.2"
+qos-common = { path = "../qos-common", features = ["user"] }

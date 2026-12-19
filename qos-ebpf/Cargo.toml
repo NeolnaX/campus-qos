@@ -1,0 +1,22 @@
+[package]
+name = "qos-ebpf"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aya-ebpf = "0.1"
+qos-common = { path = "../qos-common" }
+
+[[bin]]
+name = "qos-ebpf"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+opt-level = 3
+
+[profile.release]
+lto = true
+panic = "abort"
+codegen-units = 1
+opt-level = 3

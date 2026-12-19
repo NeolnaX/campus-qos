@@ -1,0 +1,358 @@
+#![no_std]
+#![no_main]
+
+use aya_ebpf::{
+    bindings::{TC_ACT_OK, TC_ACT_SHOT},
+    helpers::{bpf_ktime_get_ns, bpf_skb_load_bytes},
+    macros::{classifier, map},
+    maps::{Array, HashMap, LruHashMap},
+    programs::TcContext,
+};
+use qos_common::{
+    is_gaming_port, pkt_time_ns, ClientPolicy, ClientState, GlobalConfig, GlobalState,
+    DEFAULT_BURST_HORIZON_NS, GAME_ACTIVE_WINDOW_NS, PRIO_BULK_LOW, PRIO_GAMING_VIP,
+};
+
+const ETH_HDR_LEN: usize = 14;
+const ETH_P_IP: u16 = 0x0800;
+const IPPROTO_ICMP: u8 = 1;
+const IPPROTO_TCP: u8 = 6;
+const IPPROTO_UDP: u8 = 17;
+
+#[map]
+static GLOBAL_CFG: Array<GlobalConfig> = Array::with_max_entries(1, 0);
+
+#[map]
+static GLOBAL_STATE: Array<GlobalState> = Array::with_max_entries(1, 0);
+
+#[map]
+static CLIENT_POLICY: HashMap<u32, ClientPolicy> = HashMap::with_max_entries(256, 0);
+
+#[map]
+static CLIENT_STATE: LruHashMap<u32, ClientState> = LruHashMap::with_max_entries(512, 0);
+
+#[inline(always)]
+fn read_be16(buf: &[u8], off: usize) -> u16 {
+    ((buf[off] as u16) << 8) | (buf[off + 1] as u16)
+}
+
+#[inline(always)]
+fn read_be32(buf: &[u8], off: usize) -> u32 {
+    ((buf[off] as u32) << 24)
+        | ((buf[off + 1] as u32) << 16)
+        | ((buf[off + 2] as u32) << 8)
+        | (buf[off + 3] as u32)
+}
+
+#[inline(always)]
+fn is_local_or_multicast(ip_be: u32) -> bool {
+    let b0 = (ip_be >> 24) as u8;
+    b0 == 0 || b0 == 127 || b0 >= 224
+}
+
+#[inline(always)]
+fn classify_p0(proto: u8, ip_len: u16, sport: u16, dport: u16, client_prio: u32) -> bool {
+    if client_prio == PRIO_GAMING_VIP {
+        return true;
+    }
+    if proto == IPPROTO_ICMP {
+        return true;
+    }
+    if proto == IPPROTO_UDP {
+        if is_gaming_port(IPPROTO_UDP, sport) || is_gaming_port(IPPROTO_UDP, dport) {
+            return true;
+        }
+        // Small UDP tick/voice packets (exclude QUIC port 443 bulk traffic)
+        if ip_len <= 320 && sport != 443 && dport != 443 {
+            return true;
+        }
+        return false;
+    }
+    if proto == IPPROTO_TCP {
+        // Pure ACK / SYN / FIN / RST small control frames keep BBR/CUBIC ultra-responsive
+        if ip_len <= 72 {
+            return true;
+        }
+        if is_gaming_port(IPPROTO_TCP, sport) || is_gaming_port(IPPROTO_TCP, dport) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Applies virtual-clock EDT token bucket. Returns true to pass, false to drop.
+#[inline(always)]
+fn edt_check_and_advance(last_ns: &mut u64, now: u64, pkt_len: u64, rate_bps: u64, horizon_ns: u64) -> bool {
+    if rate_bps == 0 {
+        return true;
+    }
+    let delta = pkt_time_ns(pkt_len, rate_bps);
+    let base = if *last_ns > now { *last_ns } else { now };
+    let next = base.saturating_add(delta);
+    let max_ahead = if horizon_ns > 0 { horizon_ns } else { DEFAULT_BURST_HORIZON_NS };
+    if next > now.saturating_add(max_ahead) {
+        return false;
+    }
+    *last_ns = next;
+    true
+}
+
+#[inline(always)]
+fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
+    let cfg = match GLOBAL_CFG.get(0) {
+        Some(c) => *c,
+        None => return TC_ACT_OK,
+    };
+    if cfg.enabled == 0 {
+        return TC_ACT_OK;
+    }
+
+    // Load Ethernet + IPv4 (20B) + L4 ports (4B) = 38 bytes into stack buffer.
+    let mut hdr = [0u8; 38];
+    if unsafe {
+        bpf_skb_load_bytes(
+            ctx.skb.skb as *const _,
+            0,
+            hdr.as_mut_ptr() as *mut _,
+            34,
+        )
+    } < 0
+    {
+        return TC_ACT_OK;
+    }
+
+    let eth_proto = read_be16(&hdr, 12);
+    if eth_proto != ETH_P_IP {
+        return TC_ACT_OK;
+    }
+
+    let ver_ihl = hdr[ETH_HDR_LEN];
+    if (ver_ihl >> 4) != 4 {
+        return TC_ACT_OK;
+    }
+    let ihl = ((ver_ihl & 0x0f) as usize) * 4;
+    if ihl < 20 || ihl > 60 {
+        return TC_ACT_OK;
+    }
+
+    let ip_len = read_be16(&hdr, ETH_HDR_LEN + 2);
+    let proto = hdr[ETH_HDR_LEN + 9];
+    let src_ip = read_be32(&hdr, ETH_HDR_LEN + 12);
+    let dst_ip = read_be32(&hdr, ETH_HDR_LEN + 16);
+
+    // Bypass router-local management (SSH/LuCI/DNS) and LAN-to-LAN traffic.
+    let gs_ptr = match GLOBAL_STATE.get_ptr_mut(0) {
+        Some(p) => p,
+        None => return TC_ACT_OK,
+    };
+    if is_local_or_multicast(src_ip) || is_local_or_multicast(dst_ip) {
+        unsafe { (*gs_ptr).total_bypassed_local += 1 };
+        return TC_ACT_OK;
+    }
+    if cfg.lan_ip_be != 0 && (src_ip == cfg.lan_ip_be || dst_ip == cfg.lan_ip_be) {
+        unsafe { (*gs_ptr).total_bypassed_local += 1 };
+        return TC_ACT_OK;
+    }
+    if cfg.lan_mask_be != 0 && (src_ip & cfg.lan_mask_be) == (dst_ip & cfg.lan_mask_be) {
+        unsafe { (*gs_ptr).total_bypassed_local += 1 };
+        return TC_ACT_OK;
+    }
+
+    // Load L4 sport/dport safely regardless of IPv4 options.
+    let mut ports = [0u8; 4];
+    let (sport, dport) = if proto == IPPROTO_TCP || proto == IPPROTO_UDP {
+        let l4_off = (ETH_HDR_LEN + ihl) as u32;
+        if unsafe {
+            bpf_skb_load_bytes(
+                ctx.skb.skb as *const _,
+                l4_off,
+                ports.as_mut_ptr() as *mut _,
+                4,
+            )
+        } == 0
+        {
+            (read_be16(&ports, 0), read_be16(&ports, 2))
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+
+    let client_ip = if is_download { dst_ip } else { src_ip };
+    let pkt_len = (ctx.len() as u64).max(ip_len as u64);
+    let now = unsafe { bpf_ktime_get_ns() };
+
+    let policy = unsafe { CLIENT_POLICY.get(&client_ip).copied() }.unwrap_or_default();
+    let is_p0 = cfg.game_prio_enabled != 0
+        && classify_p0(proto, ip_len, sport, dport, policy.priority);
+    let is_pure_tcp_ack = proto == IPPROTO_TCP && ip_len <= 72;
+
+    // Look up or initialize per-client state in LRU map.
+    let cs_ptr = match CLIENT_STATE.get_ptr_mut(&client_ip) {
+        Some(p) => p,
+        None => {
+            let init = ClientState {
+                last_seen_ns: now,
+                ..Default::default()
+            };
+            let _ = CLIENT_STATE.insert(&client_ip, &init, 0);
+            match CLIENT_STATE.get_ptr_mut(&client_ip) {
+                Some(p) => p,
+                None => return TC_ACT_OK,
+            }
+        }
+    };
+
+    unsafe {
+        (*cs_ptr).last_seen_ns = now;
+        if is_download {
+            (*cs_ptr).rx_bytes += pkt_len;
+            (*cs_ptr).rx_pkts += 1;
+            (*gs_ptr).total_rx_bytes += pkt_len;
+            (*gs_ptr).total_rx_pkts += 1;
+        } else {
+            (*cs_ptr).tx_bytes += pkt_len;
+            (*cs_ptr).tx_pkts += 1;
+            (*gs_ptr).total_tx_bytes += pkt_len;
+            (*gs_ptr).total_tx_pkts += 1;
+        }
+    }
+
+    // Record gaming activity timestamp (for automatic bulk headroom reservation).
+    if is_p0 && !is_pure_tcp_ack {
+        unsafe {
+            (*cs_ptr).game_pkts += 1;
+            (*gs_ptr).total_game_pkts += 1;
+            (*gs_ptr).last_game_ns = now;
+        }
+    }
+
+    // 1. Per-IP explicit bandwidth cap (spares pure TCP ACKs so BBR/CUBIC stays smooth).
+    let client_rate = if is_download {
+        policy.dl_rate_bps
+    } else {
+        policy.ul_rate_bps
+    };
+    if client_rate > 0 && !is_pure_tcp_ack {
+        let ok = unsafe {
+            if is_download {
+                edt_check_and_advance(
+                    &mut (*cs_ptr).dl_last_ns,
+                    now,
+                    pkt_len,
+                    client_rate,
+                    cfg.burst_horizon_ns,
+                )
+            } else {
+                edt_check_and_advance(
+                    &mut (*cs_ptr).ul_last_ns,
+                    now,
+                    pkt_len,
+                    client_rate,
+                    cfg.burst_horizon_ns,
+                )
+            }
+        };
+        if !ok {
+            unsafe {
+                if is_download {
+                    (*cs_ptr).dl_dropped += 1;
+                    (*gs_ptr).total_dl_dropped += 1;
+                } else {
+                    (*cs_ptr).ul_dropped += 1;
+                    (*gs_ptr).total_ul_dropped += 1;
+                }
+            }
+            return TC_ACT_SHOT;
+        }
+    }
+
+    // 2. P0 Gaming / Voice / DNS / Pure-ACK fast-lane always bypasses global bulk throttling!
+    if is_p0 {
+        return TC_ACT_OK;
+    }
+
+    // 3. Global anti-Bufferbloat ceiling with automatic gaming headroom reservation.
+    let mut global_rate = if is_download {
+        cfg.dl_rate_bps
+    } else {
+        cfg.ul_rate_bps
+    };
+    if global_rate > 0 {
+        let last_game = unsafe { (*gs_ptr).last_game_ns };
+        let game_active = cfg.game_prio_enabled != 0
+            && last_game > 0
+            && now.saturating_sub(last_game) < GAME_ACTIVE_WINDOW_NS;
+        if game_active {
+            let reserve = if cfg.game_reserve_pct > 50 {
+                50
+            } else {
+                cfg.game_reserve_pct
+            } as u64;
+            let extra_low = if policy.priority == PRIO_BULK_LOW {
+                15u64
+            } else {
+                0u64
+            };
+            let keep = 100u64.saturating_sub((reserve + extra_low).min(70));
+            global_rate = (global_rate * keep) / 100;
+            if global_rate < 125_000 {
+                global_rate = 125_000; // >= 1 Mbps floor
+            }
+        } else if policy.priority == PRIO_BULK_LOW {
+            global_rate = (global_rate * 80) / 100;
+        }
+
+        let ok = unsafe {
+            if is_download {
+                edt_check_and_advance(
+                    &mut (*gs_ptr).dl_last_ns,
+                    now,
+                    pkt_len,
+                    global_rate,
+                    cfg.burst_horizon_ns,
+                )
+            } else {
+                edt_check_and_advance(
+                    &mut (*gs_ptr).ul_last_ns,
+                    now,
+                    pkt_len,
+                    global_rate,
+                    cfg.burst_horizon_ns,
+                )
+            }
+        };
+        if !ok {
+            unsafe {
+                if is_download {
+                    (*cs_ptr).dl_dropped += 1;
+                    (*gs_ptr).total_dl_dropped += 1;
+                } else {
+                    (*cs_ptr).ul_dropped += 1;
+                    (*gs_ptr).total_ul_dropped += 1;
+                }
+            }
+            return TC_ACT_SHOT;
+        }
+    }
+
+    TC_ACT_OK
+}
+
+/// Attached to `br-lan` EGRESS: shapes & meters router->LAN downloads by exact client IP.
+#[classifier]
+pub fn qos_lan_egress(ctx: TcContext) -> i32 {
+    handle_packet(&ctx, true)
+}
+
+/// Attached to `br-lan` INGRESS: shapes & meters LAN->router uploads by exact client IP (pre-NAT).
+#[classifier]
+pub fn qos_lan_ingress(ctx: TcContext) -> i32 {
+    handle_packet(&ctx, false)
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    loop {}
+}

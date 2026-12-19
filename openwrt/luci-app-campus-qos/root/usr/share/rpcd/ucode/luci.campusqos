@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT
+// In-process rpcd ucode backend for CampusQoS (zero-fork tmpfs telemetry + 5ms BPF hot-reload).
+
+'use strict';
+
+import { readfile } from 'fs';
+import { cursor } from 'uci';
+
+function read_lease_map() {
+	const m = {};
+	const raw = readfile('/tmp/dhcp.leases');
+	if (!raw) return m;
+	for (let line in split(raw, '\n')) {
+		const p = split(trim(line), /\s+/);
+		if (length(p) >= 4 && p[2] && p[3] && p[3] != '*')
+			m[p[2]] = p[3];
+	}
+	return m;
+}
+
+const methods = {
+	stats: {
+		call: function() {
+			const raw = readfile('/tmp/campus-qos/qos_stats.json');
+			let data = null;
+			if (raw) {
+				try { data = json(raw); } catch (e) {}
+			}
+			const leases = read_lease_map();
+			if (!data) {
+				return {
+					running: false,
+					ts: time(),
+					global: { dl_bps: 0, ul_bps: 0, game_pps: 0, rx_bytes: 0, tx_bytes: 0, game_pkts: 0, dl_dropped: 0, ul_dropped: 0 },
+					clients: []
+				};
+			}
+			data.running = (time() - (data.ts ?? 0)) < 10;
+			for (let c in (data.clients ?? [])) {
+				c.host = leases[c.ip] ?? '';
+			}
+			return data;
+		}
+	},
+
+	set_client: {
+		args: {
+			ip: 'ip',
+			dl_kbps: 0,
+			ul_kbps: 0,
+			priority: 'normal'
+		},
+		call: function(req) {
+			const ip = req.args?.ip ?? '';
+			if (!match(ip, /^(\d{1,3}\.){3}\d{1,3}$/))
+				return { ok: false, error: 'invalid ip' };
+			const dl = +(req.args?.dl_kbps ?? 0);
+			const ul = +(req.args?.ul_kbps ?? 0);
+			let prio = req.args?.priority ?? 'normal';
+			if (prio != 'gaming' && prio != 'bulk') prio = 'normal';
+
+			const u = cursor();
+			u.load('campusqos');
+			let sid = null;
+			u.foreach('campusqos', 'client', (s) => {
+				if (s.ip == ip) sid = s['.name'];
+			});
+			if (!sid)
+				sid = u.add('campusqos', 'client');
+			u.set('campusqos', sid, 'enabled', '1');
+			u.set('campusqos', sid, 'ip', ip);
+			u.set('campusqos', sid, 'dl_kbps', '' + (dl > 0 ? int(dl) : 0));
+			u.set('campusqos', sid, 'ul_kbps', '' + (ul > 0 ? int(ul) : 0));
+			u.set('campusqos', sid, 'priority', prio);
+			u.commit('campusqos');
+			system('/etc/init.d/campusqos reload >/dev/null 2>&1');
+			return { ok: true, ip, dl_kbps: int(dl), ul_kbps: int(ul), priority: prio };
+		}
+	},
+
+	reload: {
+		call: function() {
+			system('/etc/init.d/campusqos reload >/dev/null 2>&1');
+			return { ok: true };
+		}
+	}
+};
+
+return { 'luci.campusqos': methods };

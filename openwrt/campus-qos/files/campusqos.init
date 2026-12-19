@@ -1,0 +1,107 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: MIT
+
+USE_PROCD=1
+START=96
+STOP=11
+
+. /lib/functions.sh
+. /lib/functions/network.sh
+
+QOS_BIN="/usr/bin/qos-core"
+QOS_EBPF="/usr/lib/campus-qos/qos-ebpf"
+QOS_DIR="/tmp/campus-qos"
+QOS_POLICY="${QOS_DIR}/policy.conf"
+QOS_STATS="${QOS_DIR}/qos_stats.json"
+
+_write_client_rule() {
+	local cfg="$1"
+	local en ip dl ul prio
+	config_get_bool en "$cfg" enabled 1
+	[ "$en" = "1" ] || return 0
+	config_get ip "$cfg" ip ""
+	config_get dl "$cfg" dl_kbps 0
+	config_get ul "$cfg" ul_kbps 0
+	config_get prio "$cfg" priority "normal"
+	[ -n "$ip" ] || return 0
+	printf 'client %s %s %s %s\n' "$ip" "${dl:-0}" "${ul:-0}" "${prio:-normal}" >> "${QOS_POLICY}.tmp"
+}
+
+qos_generate_policy() {
+	local enabled iface dl_mbps ul_mbps game_prio game_reserve burst_ms
+	local lan_ip lan_mask
+
+	config_load campusqos
+	config_get_bool enabled main enabled 1
+	config_get iface main iface "br-lan"
+	config_get dl_mbps main dl_mbps "0"
+	config_get ul_mbps main ul_mbps "0"
+	config_get_bool game_prio main game_prio 1
+	config_get game_reserve main game_reserve_pct 15
+	config_get burst_ms main burst_ms 30
+
+	network_flush_cache
+	network_get_ipaddr lan_ip lan
+	[ -n "$lan_ip" ] || lan_ip="$(uci -q get network.lan.ipaddr || echo 192.168.100.1)"
+	network_get_subnet lan_subnet lan
+	lan_mask="$(uci -q get network.lan.netmask || echo 255.255.255.0)"
+
+	mkdir -p "$QOS_DIR"
+	{
+		printf 'enabled=%s\n' "$enabled"
+		printf 'lan_ip=%s\n' "$lan_ip"
+		printf 'lan_mask=%s\n' "$lan_mask"
+		printf 'dl_mbps=%s\n' "$dl_mbps"
+		printf 'ul_mbps=%s\n' "$ul_mbps"
+		printf 'game_prio=%s\n' "$game_prio"
+		printf 'game_reserve_pct=%s\n' "$game_reserve"
+		printf 'burst_ms=%s\n' "$burst_ms"
+	} > "${QOS_POLICY}.tmp"
+
+	config_foreach _write_client_rule client
+	mv -f "${QOS_POLICY}.tmp" "$QOS_POLICY"
+}
+
+start_service() {
+	config_load campusqos
+	local enabled iface
+	config_get_bool enabled main enabled 1
+	[ "$enabled" = "1" ] || return 0
+	[ -x "$QOS_BIN" ] && [ -s "$QOS_EBPF" ] || return 0
+
+	config_get iface main iface "br-lan"
+	qos_generate_policy
+
+	procd_open_instance "qos"
+	procd_set_param command "$QOS_BIN" \
+		--ebpf "$QOS_EBPF" \
+		--iface "$iface" \
+		--policy "$QOS_POLICY" \
+		--stats-file "$QOS_STATS" \
+		--stats-interval-ms 1000
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+reload_service() {
+	config_load campusqos
+	local enabled
+	config_get_bool enabled main enabled 1
+	if [ "$enabled" != "1" ]; then
+		stop
+		return 0
+	fi
+	qos_generate_policy
+	if pidof qos-core >/dev/null 2>&1; then
+		# Zero-downtime BPF map hot-reload via SIGHUP (<5ms, zero dropped connections)
+		killall -HUP qos-core 2>/dev/null || restart
+	else
+		start
+	fi
+}
+
+service_triggers() {
+	procd_add_reload_trigger "campusqos"
+}

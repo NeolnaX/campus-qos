@@ -1,0 +1,137 @@
+name: Build & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  EBPF_TOOLCHAIN: nightly-2025-12-01
+  BPF_LINKER_VERSION: v0.13.0
+
+jobs:
+  test-and-ebpf:
+    name: Test & Build eBPF
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install nightly Rust toolchain for eBPF
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.EBPF_TOOLCHAIN }}
+          components: rust-src
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            qos-ebpf
+          shared-key: campus-qos-${{ env.EBPF_TOOLCHAIN }}
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Install prebuilt bpf-linker (${{ env.BPF_LINKER_VERSION }})
+        run: |
+          TMP_BPF="$(mktemp -d)"
+          curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst" \
+            | tar --zstd -xf - -C "$TMP_BPF"
+          BPF_BIN="$(find "$TMP_BPF" -name bpf-linker \( -type f -o -type l \) | head -n 1)"
+          test -n "$BPF_BIN"
+          install -Dm755 "$BPF_BIN" "$HOME/.local/bin/bpf-linker"
+          rm -rf "$TMP_BPF"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/bpf-linker" --version
+
+      - name: Compile qos-ebpf bytecode
+        run: |
+          cargo run -p xtask -- build-ebpf --release
+          file qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf
+          ls -lh qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf
+
+      - name: Upload qos-ebpf artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qos-ebpf
+          path: qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf
+          if-no-files-found: error
+          retention-days: 14
+
+  build-cross:
+    name: Build (${{ matrix.target }})
+    needs: test-and-ebpf
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            linker: x86_64-linux-gnu-gcc
+            pkg: musl-tools
+          - target: aarch64-unknown-linux-musl
+            linker: aarch64-linux-gnu-gcc
+            pkg: gcc-aarch64-linux-gnu
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross-linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.pkg }}
+
+      - name: Download qos-ebpf artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: qos-ebpf
+          path: dist-ebpf
+
+      - name: Build static musl qos-core
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build -p qos-core --release --target ${{ matrix.target }}
+          file target/${{ matrix.target }}/release/qos-core
+          ls -lh target/${{ matrix.target }}/release/qos-core
+
+      - name: Package release tarball
+        run: |
+          VER="0.1.0-git.${GITHUB_SHA::7}"
+          PKG_DIR="campus-qos-${VER}-${{ matrix.target }}"
+          mkdir -p "${PKG_DIR}/openwrt"
+          cp "target/${{ matrix.target }}/release/qos-core" "${PKG_DIR}/qos-core"
+          cp "dist-ebpf/qos-ebpf" "${PKG_DIR}/qos-ebpf"
+          cp -r openwrt/* "${PKG_DIR}/openwrt/"
+          tar -czf "${PKG_DIR}.tar.gz" "${PKG_DIR}"
+          ls -lh "${PKG_DIR}.tar.gz"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.target }}
+          path: campus-qos-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
