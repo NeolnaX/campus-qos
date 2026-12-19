@@ -2,10 +2,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-use aya::maps::{Array, HashMap as BpfHashMap};
+use aya::maps::{Array, HashMap as BpfHashMap, PerCpuArray};
 use aya::programs::{tc, SchedClassifier, TcAttachType};
 use aya::{Ebpf, EbpfLoader};
-use qos_common::{ClientPolicy, ClientState, GlobalConfig, GlobalState};
+use qos_common::{ClientPolicy, ClientState, GlobalClock, GlobalConfig, GlobalState};
 
 use crate::policy::LoadedPolicy;
 
@@ -13,6 +13,7 @@ pub struct QosEbpfEngine {
     bpf: Ebpf,
     iface: String,
     active_policy_keys: HashSet<u32>,
+    active_port_keys: HashSet<u32>,
 }
 
 impl QosEbpfEngine {
@@ -60,6 +61,7 @@ impl QosEbpfEngine {
             bpf,
             iface: iface.to_string(),
             active_policy_keys: HashSet::new(),
+            active_port_keys: HashSet::new(),
         };
         engine.apply_policy(policy)?;
         Ok(engine)
@@ -96,6 +98,19 @@ impl QosEbpfEngine {
             }
             self.active_policy_keys = new_keys;
         }
+
+        if let Some(pmap_raw) = self.bpf.map_mut("CUSTOM_PORTS") {
+            if let Ok(mut pmap) = BpfHashMap::<_, u32, u8>::try_from(pmap_raw) {
+                let new_ports = policy.custom_ports.clone();
+                for stale in self.active_port_keys.difference(&new_ports) {
+                    let _ = pmap.remove(stale);
+                }
+                for &k in &new_ports {
+                    let _ = pmap.insert(k, 1u8, 0);
+                }
+                self.active_port_keys = new_ports;
+            }
+        }
         Ok(())
     }
 
@@ -112,14 +127,58 @@ impl QosEbpfEngine {
     }
 
     pub fn read_global_state(&self) -> GlobalState {
-        if let Some(map) = self.bpf.map("GLOBAL_STATE") {
-            if let Ok(arr) = Array::<_, GlobalState>::try_from(map) {
-                if let Ok(val) = arr.get(&0, 0) {
-                    return val;
+        let mut agg = GlobalState::default();
+        if let Some(map) = self.bpf.map("GLOBAL_CLOCK") {
+            if let Ok(arr) = Array::<_, GlobalClock>::try_from(map) {
+                if let Ok(clk) = arr.get(&0, 0) {
+                    agg.dl_last_ns = clk.dl_last_ns;
+                    agg.ul_last_ns = clk.ul_last_ns;
+                    agg.last_game_ns = clk.last_game_ns;
+                    agg.last_now_ns = clk.last_now_ns;
                 }
             }
         }
-        GlobalState::default()
+        if let Some(map) = self.bpf.map("GLOBAL_STATS") {
+            if let Ok(arr) = PerCpuArray::<_, GlobalState>::try_from(map) {
+                if let Ok(per_cpu) = arr.get(&0, 0) {
+                    for s in per_cpu.iter() {
+                        agg.total_rx_bytes = agg.total_rx_bytes.saturating_add(s.total_rx_bytes);
+                        agg.total_tx_bytes = agg.total_tx_bytes.saturating_add(s.total_tx_bytes);
+                        agg.total_rx_pkts = agg.total_rx_pkts.saturating_add(s.total_rx_pkts);
+                        agg.total_tx_pkts = agg.total_tx_pkts.saturating_add(s.total_tx_pkts);
+                        agg.total_game_pkts = agg.total_game_pkts.saturating_add(s.total_game_pkts);
+                        agg.total_game_bytes = agg.total_game_bytes.saturating_add(s.total_game_bytes);
+                        agg.total_ack_pkts = agg.total_ack_pkts.saturating_add(s.total_ack_pkts);
+                        agg.total_dl_dropped = agg.total_dl_dropped.saturating_add(s.total_dl_dropped);
+                        agg.total_ul_dropped = agg.total_ul_dropped.saturating_add(s.total_ul_dropped);
+                        agg.per_ip_dl_dropped = agg.per_ip_dl_dropped.saturating_add(s.per_ip_dl_dropped);
+                        agg.per_ip_ul_dropped = agg.per_ip_ul_dropped.saturating_add(s.per_ip_ul_dropped);
+                        agg.global_dl_dropped = agg.global_dl_dropped.saturating_add(s.global_dl_dropped);
+                        agg.global_ul_dropped = agg.global_ul_dropped.saturating_add(s.global_ul_dropped);
+                        agg.total_ecn_marked = agg.total_ecn_marked.saturating_add(s.total_ecn_marked);
+                        agg.total_bypassed_local = agg.total_bypassed_local.saturating_add(s.total_bypassed_local);
+                        agg.tcp_bytes = agg.tcp_bytes.saturating_add(s.tcp_bytes);
+                        agg.tcp_pkts = agg.tcp_pkts.saturating_add(s.tcp_pkts);
+                        agg.udp_bytes = agg.udp_bytes.saturating_add(s.udp_bytes);
+                        agg.udp_pkts = agg.udp_pkts.saturating_add(s.udp_pkts);
+                        agg.icmp_pkts = agg.icmp_pkts.saturating_add(s.icmp_pkts);
+                        agg.ipv6_bytes = agg.ipv6_bytes.saturating_add(s.ipv6_bytes);
+                        agg.ipv6_pkts = agg.ipv6_pkts.saturating_add(s.ipv6_pkts);
+                        agg.p0_bytes = agg.p0_bytes.saturating_add(s.p0_bytes);
+                        agg.p0_pkts = agg.p0_pkts.saturating_add(s.p0_pkts);
+                        agg.p1_bytes = agg.p1_bytes.saturating_add(s.p1_bytes);
+                        agg.p1_pkts = agg.p1_pkts.saturating_add(s.p1_pkts);
+                        agg.p2_bytes = agg.p2_bytes.saturating_add(s.p2_bytes);
+                        agg.p2_pkts = agg.p2_pkts.saturating_add(s.p2_pkts);
+                        agg.sz_tiny_pkts = agg.sz_tiny_pkts.saturating_add(s.sz_tiny_pkts);
+                        agg.sz_small_pkts = agg.sz_small_pkts.saturating_add(s.sz_small_pkts);
+                        agg.sz_med_pkts = agg.sz_med_pkts.saturating_add(s.sz_med_pkts);
+                        agg.sz_large_pkts = agg.sz_large_pkts.saturating_add(s.sz_large_pkts);
+                    }
+                }
+            }
+        }
+        agg
     }
 
     pub fn read_client_states(&self) -> Vec<(u32, ClientState)> {

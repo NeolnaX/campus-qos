@@ -16,7 +16,8 @@ pub struct GlobalConfig {
     pub lan_mask_be: u32,
     pub game_prio_enabled: u32,
     pub game_reserve_pct: u32,
-    pub _pad: u32,
+    /// 1 = mark ECN CE at 75% EDT burst horizon before hard drop.
+    pub ecn_enabled: u32,
     /// Global download cap in bytes/sec (0 = unlimited).
     pub dl_rate_bps: u64,
     /// Global upload cap in bytes/sec (0 = unlimited).
@@ -33,12 +34,22 @@ impl Default for GlobalConfig {
             lan_mask_be: 0,
             game_prio_enabled: 1,
             game_reserve_pct: DEFAULT_GAME_RESERVE_PCT,
-            _pad: 0,
+            ecn_enabled: 1,
             dl_rate_bps: 0,
             ul_rate_bps: 0,
             burst_horizon_ns: DEFAULT_BURST_HORIZON_NS,
         }
     }
+}
+
+/// Shared EDT virtual-clock timestamps (kept minimal to avoid cross-CPU counter contention).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlobalClock {
+    pub dl_last_ns: u64,
+    pub ul_last_ns: u64,
+    pub last_game_ns: u64,
+    pub last_now_ns: u64,
 }
 
 #[repr(C)]
@@ -90,6 +101,7 @@ pub struct GlobalState {
     pub per_ip_ul_dropped: u64,
     pub global_dl_dropped: u64,
     pub global_ul_dropped: u64,
+    pub total_ecn_marked: u64,
     pub total_bypassed_local: u64,
     // Protocol breakdown
     pub tcp_bytes: u64,
@@ -97,6 +109,8 @@ pub struct GlobalState {
     pub udp_bytes: u64,
     pub udp_pkts: u64,
     pub icmp_pkts: u64,
+    pub ipv6_bytes: u64,
+    pub ipv6_pkts: u64,
     // Priority tier breakdown (P0 gaming/voice/ack, P1 normal, P2 low-prio bulk)
     pub p0_bytes: u64,
     pub p0_pkts: u64,
@@ -116,11 +130,19 @@ pub struct GlobalState {
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for GlobalConfig {}
 #[cfg(feature = "user")]
+unsafe impl aya::Pod for GlobalClock {}
+#[cfg(feature = "user")]
 unsafe impl aya::Pod for ClientPolicy {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for ClientState {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for GlobalState {}
+
+/// Packs `(proto, port)` into a BPF `CUSTOM_PORTS` map key.
+#[inline(always)]
+pub fn custom_port_key(proto: u8, port: u16) -> u32 {
+    ((proto as u32) << 16) | (port as u32)
+}
 
 /// Computes virtual serialization time in nanoseconds for `pkt_len` bytes at `rate_bps` bytes/sec.
 #[inline(always)]
@@ -141,6 +163,8 @@ pub fn is_gaming_port(proto: u8, port: u16) -> bool {
             || (port >= 5000 && port <= 5500)
             || (port >= 7000 && port <= 9000)
             || (port >= 10000 && port <= 10100)
+            || (port >= 17000 && port <= 18000)
+            || (port >= 20000 && port <= 22100)
             || (port >= 27000 && port <= 27200)
     } else if proto == 6 {
         port == 2099
@@ -148,6 +172,7 @@ pub fn is_gaming_port(proto: u8, port: u16) -> bool {
             || port == 5223
             || (port >= 8393 && port <= 8400)
             || port == 10012
+            || port == 14000
     } else {
         false
     }

@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
 
 use qos_common::{
-    ClientPolicy, GlobalConfig, DEFAULT_BURST_HORIZON_NS, DEFAULT_GAME_RESERVE_PCT, PRIO_BULK_LOW,
-    PRIO_GAMING_VIP, PRIO_NORMAL,
+    custom_port_key, ClientPolicy, GlobalConfig, DEFAULT_BURST_HORIZON_NS,
+    DEFAULT_GAME_RESERVE_PCT, PRIO_BULK_LOW, PRIO_GAMING_VIP, PRIO_NORMAL,
 };
 
 use crate::autorate::AutoRateConfig;
@@ -15,6 +15,8 @@ pub struct LoadedPolicy {
     pub global: GlobalConfig,
     pub autorate: AutoRateConfig,
     pub clients: HashMap<u32, ClientPolicy>,
+    /// Custom P0 gaming/voice ports keyed by `(proto << 16) | port`.
+    pub custom_ports: HashSet<u32>,
 }
 
 /// Converts megabits/sec (Mbps) to bytes/sec.
@@ -50,6 +52,7 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
         global: GlobalConfig::default(),
         autorate: AutoRateConfig::default(),
         clients: HashMap::new(),
+        custom_ports: HashSet::new(),
     };
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -111,6 +114,35 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
                 "burst_ms" => {
                     let ms = val.parse::<u64>().unwrap_or(30).clamp(5, 200);
                     out.global.burst_horizon_ns = ms.saturating_mul(1_000_000);
+                }
+                "ecn" => out.global.ecn_enabled = if val == "0" { 0 } else { 1 },
+                "game_ports" => {
+                    for tok in val.split(|c: char| c == ',' || c.is_whitespace()) {
+                        let t = tok.trim();
+                        if t.is_empty() || out.custom_ports.len() >= 256 {
+                            continue;
+                        }
+                        if let Some((p_str, port_str)) = t.split_once(':') {
+                            if let Ok(port) = port_str.trim().parse::<u16>() {
+                                if port > 0 {
+                                    match p_str.trim().to_ascii_lowercase().as_str() {
+                                        "udp" => {
+                                            out.custom_ports.insert(custom_port_key(17, port));
+                                        }
+                                        "tcp" => {
+                                            out.custom_ports.insert(custom_port_key(6, port));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        } else if let Ok(port) = t.parse::<u16>() {
+                            if port > 0 {
+                                out.custom_ports.insert(custom_port_key(17, port));
+                                out.custom_ports.insert(custom_port_key(6, port));
+                            }
+                        }
+                    }
                 }
                 "autorate" => out.autorate.enabled = val == "1" || val == "true",
                 "dl_min_mbps" => {
@@ -181,6 +213,8 @@ ul_mbps=100
 game_prio=1
 game_reserve_pct=20
 burst_ms=25
+ecn=1
+game_ports=udp:22000,tcp:14000,27015
 client 192.168.100.203 0 0 gaming
 client 192.168.100.208 20000 5000 bulk
 ";
@@ -191,6 +225,11 @@ client 192.168.100.208 20000 5000 bulk
         assert_eq!(pol.global.ul_rate_bps, 12_500_000);
         assert_eq!(pol.global.game_reserve_pct, 20);
         assert_eq!(pol.global.burst_horizon_ns, 25_000_000);
+        assert_eq!(pol.global.ecn_enabled, 1);
+        assert!(pol.custom_ports.contains(&custom_port_key(17, 22000)));
+        assert!(pol.custom_ports.contains(&custom_port_key(6, 14000)));
+        assert!(pol.custom_ports.contains(&custom_port_key(17, 27015)));
+        assert!(pol.custom_ports.contains(&custom_port_key(6, 27015)));
         assert_eq!(pol.clients.len(), 2);
 
         let pc = pol.clients[&u32::from(Ipv4Addr::new(192, 168, 100, 203))];

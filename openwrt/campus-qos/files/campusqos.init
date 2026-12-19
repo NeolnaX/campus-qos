@@ -28,7 +28,7 @@ _write_client_rule() {
 }
 
 qos_generate_policy() {
-	local enabled iface dl_mbps ul_mbps game_prio game_reserve burst_ms
+	local enabled iface dl_mbps ul_mbps game_prio game_reserve burst_ms ecn game_ports
 	local autorate dl_min dl_max ul_min ul_max rtt_thresh reflectors
 	local lan_ip lan_mask
 
@@ -40,6 +40,8 @@ qos_generate_policy() {
 	config_get_bool game_prio main game_prio 1
 	config_get game_reserve main game_reserve_pct 15
 	config_get burst_ms main burst_ms 30
+	config_get_bool ecn main ecn 1
+	config_get game_ports main game_ports ""
 	config_get_bool autorate main autorate 0
 	config_get dl_min main dl_min_mbps "20"
 	config_get dl_max main dl_max_mbps "500"
@@ -64,6 +66,8 @@ qos_generate_policy() {
 		printf 'game_prio=%s\n' "$game_prio"
 		printf 'game_reserve_pct=%s\n' "$game_reserve"
 		printf 'burst_ms=%s\n' "$burst_ms"
+		printf 'ecn=%s\n' "$ecn"
+		[ -n "$game_ports" ] && printf 'game_ports=%s\n' "$game_ports"
 		printf 'autorate=%s\n' "$autorate"
 		printf 'dl_min_mbps=%s\n' "$dl_min"
 		printf 'dl_max_mbps=%s\n' "$dl_max"

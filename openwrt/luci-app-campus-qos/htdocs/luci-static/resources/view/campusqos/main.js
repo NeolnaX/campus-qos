@@ -458,17 +458,18 @@ return view.extend({
 			var totDrop = (Number(g.dl_dropped) || 0) + (Number(g.ul_dropped) || 0);
 			var totPkts = (Number(g.rx_pkts) || 0) + (Number(g.tx_pkts) || 0);
 			var dropPct = totPkts > 0 ? (totDrop * 100 / totPkts) : 0;
+			var ecnCnt = Number(g.ecn_marked) || 0;
 			kDr.v.textContent = fmtNum(totDrop);
-			kDr.r.textContent = dropPct.toFixed(2) + '% 丢包';
+			kDr.r.textContent = dropPct.toFixed(2) + '% 丢包 · ECN ' + fmtNum(ecnCnt);
 			kDr.s.textContent = '单设备 ' + fmtNum((g.per_ip_dl_dropped || 0) + (g.per_ip_ul_dropped || 0)) +
 				' · 全局防抖 ' + fmtNum((g.global_dl_dropped || 0) + (g.global_ul_dropped || 0));
 
-			var tcpB = Number(pr.tcp_bytes) || 0, udpB = Number(pr.udp_bytes) || 0;
+			var tcpB = Number(pr.tcp_bytes) || 0, udpB = Number(pr.udp_bytes) || 0, v6B = Number(pr.ipv6_bytes) || 0;
 			var protoB = tcpB + udpB;
 			var tcpPct = protoB > 0 ? (tcpB * 100 / protoB) : 0;
 			var udpPct = protoB > 0 ? (udpB * 100 / protoB) : 0;
 			kPr.v.textContent = tcpPct.toFixed(0) + '% / ' + udpPct.toFixed(0) + '%';
-			kPr.r.textContent = 'ICMP ' + fmtNum(pr.icmp_pkts);
+			kPr.r.textContent = 'IPv6 ' + fmtBytes(v6B) + ' · ICMP ' + fmtNum(pr.icmp_pkts);
 			kPr.s.textContent = 'TCP ' + fmtBytes(tcpB) + ' · UDP ' + fmtBytes(udpB);
 
 			var vipCnt = 0, capCnt = 0;
@@ -628,6 +629,12 @@ return view.extend({
 		o.datatype = 'range(0,50)'; o.default = '15';
 		o = s.option(form.Value, 'burst_ms', _('EDT 最大突发窗口 (毫秒)'));
 		o.datatype = 'range(5,200)'; o.default = '30';
+		o = s.option(form.Flag, 'ecn', _('启用 ECN 温和拥塞标记（75% 突发水位提前通知降窗）'),
+			_('对支持 ECN 的 IPv4/IPv6 大象流在硬丢包前自动写入 CE 标志，让发送端平滑降速、减少 TCP 重传抖动。'));
+		o.rmempty = false; o.default = '1';
+		o = s.option(form.Value, 'game_ports', _('自定义 P0 游戏加速端口（可选，逗号分隔）'),
+			_('已内置无畏契约 / Deadlock / Steam / 王者荣耀常用端口；如需追加可填如 udp:22000,tcp:14000,27015（支持 5ms 热更新 BPF Map）。'));
+		o.placeholder = 'udp:22000,tcp:14000';
 
 		o = s.option(form.Flag, 'autorate', _('启用 AutoRate 校园网波动自适应限速（延迟闭环 AIMD）'),
 			_('开启后自动根据多节点 RTT 排队膨胀 (+ΔRTT) 动态调整全局上下行上限：高峰拥塞立即退避压平游戏 Ping，空闲时平滑恢复满速。'));
