@@ -66,14 +66,12 @@ fn classify_p0(proto: u8, ip_len: u16, sport: u16, dport: u16, client_prio: u32)
         if is_gaming_port(IPPROTO_UDP, sport) || is_gaming_port(IPPROTO_UDP, dport) {
             return true;
         }
-        // Small UDP tick/voice packets (exclude QUIC port 443 bulk traffic)
         if ip_len <= 320 && sport != 443 && dport != 443 {
             return true;
         }
         return false;
     }
     if proto == IPPROTO_TCP {
-        // Pure ACK / SYN / FIN / RST small control frames keep BBR/CUBIC ultra-responsive
         if ip_len <= 72 {
             return true;
         }
@@ -86,14 +84,24 @@ fn classify_p0(proto: u8, ip_len: u16, sport: u16, dport: u16, client_prio: u32)
 
 /// Applies virtual-clock EDT token bucket. Returns true to pass, false to drop.
 #[inline(always)]
-fn edt_check_and_advance(last_ns: &mut u64, now: u64, pkt_len: u64, rate_bps: u64, horizon_ns: u64) -> bool {
+fn edt_check_and_advance(
+    last_ns: &mut u64,
+    now: u64,
+    pkt_len: u64,
+    rate_bps: u64,
+    horizon_ns: u64,
+) -> bool {
     if rate_bps == 0 {
         return true;
     }
     let delta = pkt_time_ns(pkt_len, rate_bps);
     let base = if *last_ns > now { *last_ns } else { now };
     let next = base.saturating_add(delta);
-    let max_ahead = if horizon_ns > 0 { horizon_ns } else { DEFAULT_BURST_HORIZON_NS };
+    let max_ahead = if horizon_ns > 0 {
+        horizon_ns
+    } else {
+        DEFAULT_BURST_HORIZON_NS
+    };
     if next > now.saturating_add(max_ahead) {
         return false;
     }
@@ -111,7 +119,6 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
         return TC_ACT_OK;
     }
 
-    // Load Ethernet + IPv4 (20B) + L4 ports (4B) = 38 bytes into stack buffer.
     let mut hdr = [0u8; 38];
     if unsafe {
         bpf_skb_load_bytes(
@@ -125,8 +132,7 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
         return TC_ACT_OK;
     }
 
-    let eth_proto = read_be16(&hdr, 12);
-    if eth_proto != ETH_P_IP {
+    if read_be16(&hdr, 12) != ETH_P_IP {
         return TC_ACT_OK;
     }
 
@@ -144,7 +150,6 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
     let src_ip = read_be32(&hdr, ETH_HDR_LEN + 12);
     let dst_ip = read_be32(&hdr, ETH_HDR_LEN + 16);
 
-    // Bypass router-local management (SSH/LuCI/DNS) and LAN-to-LAN traffic.
     let gs_ptr = match GLOBAL_STATE.get_ptr_mut(0) {
         Some(p) => p,
         None => return TC_ACT_OK,
@@ -162,7 +167,6 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
         return TC_ACT_OK;
     }
 
-    // Load L4 sport/dport safely regardless of IPv4 options.
     let mut ports = [0u8; 4];
     let (sport, dport) = if proto == IPPROTO_TCP || proto == IPPROTO_UDP {
         let l4_off = (ETH_HDR_LEN + ihl) as u32;
@@ -192,7 +196,6 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
         && classify_p0(proto, ip_len, sport, dport, policy.priority);
     let is_pure_tcp_ack = proto == IPPROTO_TCP && ip_len <= 72;
 
-    // Look up or initialize per-client state in LRU map.
     let cs_ptr = match CLIENT_STATE.get_ptr_mut(&client_ip) {
         Some(p) => p,
         None => {
@@ -209,6 +212,7 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
     };
 
     unsafe {
+        (*gs_ptr).last_now_ns = now;
         (*cs_ptr).last_seen_ns = now;
         if is_download {
             (*cs_ptr).rx_bytes += pkt_len;
@@ -221,14 +225,50 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
             (*gs_ptr).total_tx_bytes += pkt_len;
             (*gs_ptr).total_tx_pkts += 1;
         }
-    }
 
-    // Record gaming activity timestamp (for automatic bulk headroom reservation).
-    if is_p0 && !is_pure_tcp_ack {
-        unsafe {
-            (*cs_ptr).game_pkts += 1;
-            (*gs_ptr).total_game_pkts += 1;
-            (*gs_ptr).last_game_ns = now;
+        // Protocol counters
+        if proto == IPPROTO_TCP {
+            (*cs_ptr).tcp_pkts += 1;
+            (*gs_ptr).tcp_pkts += 1;
+            (*gs_ptr).tcp_bytes += pkt_len;
+        } else if proto == IPPROTO_UDP {
+            (*cs_ptr).udp_pkts += 1;
+            (*gs_ptr).udp_pkts += 1;
+            (*gs_ptr).udp_bytes += pkt_len;
+        } else if proto == IPPROTO_ICMP {
+            (*gs_ptr).icmp_pkts += 1;
+        }
+
+        // Packet size histogram
+        if pkt_len <= 128 {
+            (*gs_ptr).sz_tiny_pkts += 1;
+        } else if pkt_len <= 512 {
+            (*gs_ptr).sz_small_pkts += 1;
+        } else if pkt_len <= 1024 {
+            (*gs_ptr).sz_med_pkts += 1;
+        } else {
+            (*gs_ptr).sz_large_pkts += 1;
+        }
+
+        // Priority tier counters
+        if is_p0 {
+            (*gs_ptr).p0_pkts += 1;
+            (*gs_ptr).p0_bytes += pkt_len;
+            if is_pure_tcp_ack {
+                (*gs_ptr).total_ack_pkts += 1;
+            } else {
+                (*cs_ptr).game_pkts += 1;
+                (*cs_ptr).game_bytes += pkt_len;
+                (*gs_ptr).total_game_pkts += 1;
+                (*gs_ptr).total_game_bytes += pkt_len;
+                (*gs_ptr).last_game_ns = now;
+            }
+        } else if policy.priority == PRIO_BULK_LOW {
+            (*gs_ptr).p2_pkts += 1;
+            (*gs_ptr).p2_bytes += pkt_len;
+        } else {
+            (*gs_ptr).p1_pkts += 1;
+            (*gs_ptr).p1_bytes += pkt_len;
         }
     }
 
@@ -263,9 +303,11 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
                 if is_download {
                     (*cs_ptr).dl_dropped += 1;
                     (*gs_ptr).total_dl_dropped += 1;
+                    (*gs_ptr).per_ip_dl_dropped += 1;
                 } else {
                     (*cs_ptr).ul_dropped += 1;
                     (*gs_ptr).total_ul_dropped += 1;
+                    (*gs_ptr).per_ip_ul_dropped += 1;
                 }
             }
             return TC_ACT_SHOT;
@@ -302,7 +344,7 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
             let keep = 100u64.saturating_sub((reserve + extra_low).min(70));
             global_rate = (global_rate * keep) / 100;
             if global_rate < 125_000 {
-                global_rate = 125_000; // >= 1 Mbps floor
+                global_rate = 125_000;
             }
         } else if policy.priority == PRIO_BULK_LOW {
             global_rate = (global_rate * 80) / 100;
@@ -332,9 +374,11 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
                 if is_download {
                     (*cs_ptr).dl_dropped += 1;
                     (*gs_ptr).total_dl_dropped += 1;
+                    (*gs_ptr).global_dl_dropped += 1;
                 } else {
                     (*cs_ptr).ul_dropped += 1;
                     (*gs_ptr).total_ul_dropped += 1;
+                    (*gs_ptr).global_ul_dropped += 1;
                 }
             }
             return TC_ACT_SHOT;

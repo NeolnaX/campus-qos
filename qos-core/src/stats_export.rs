@@ -1,15 +1,32 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use qos_common::{ClientPolicy, ClientState, GlobalConfig, GlobalState, PRIO_BULK_LOW, PRIO_GAMING_VIP};
+use qos_common::{
+    ClientPolicy, ClientState, GlobalConfig, GlobalState, GAME_ACTIVE_WINDOW_NS, PRIO_BULK_LOW,
+    PRIO_GAMING_VIP,
+};
+
+const HISTORY_CAP: usize = 60;
+
+#[derive(Clone, Copy)]
+struct HistPoint {
+    dl_kbps: u64,
+    ul_kbps: u64,
+    game_pps: u64,
+    drop_pps: u64,
+}
 
 pub struct RateTracker {
     prev_global: Option<(GlobalState, f64)>,
-    prev_clients: HashMap<u32, (u64, u64, u64)>, // (rx_bytes, tx_bytes, game_pkts)
+    prev_clients: HashMap<u32, (u64, u64, u64, u64, u64)>, // (rx_b, tx_b, rx_p, tx_p, game_p)
+    peak_dl_bps: u64,
+    peak_ul_bps: u64,
+    peak_game_pps: u64,
+    history: VecDeque<HistPoint>,
 }
 
 impl RateTracker {
@@ -17,6 +34,10 @@ impl RateTracker {
         Self {
             prev_global: None,
             prev_clients: HashMap::new(),
+            peak_dl_bps: 0,
+            peak_ul_bps: 0,
+            peak_game_pps: 0,
+            history: VecDeque::with_capacity(HISTORY_CAP),
         }
     }
 
@@ -35,45 +56,114 @@ impl RateTracker {
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let (dl_bps, ul_bps, game_pps, dt) = if let Some((pg, pt)) = self.prev_global {
-            let dt = (now_mono_s - pt).max(0.1);
-            let drx = gs.total_rx_bytes.saturating_sub(pg.total_rx_bytes) as f64;
-            let dtx = gs.total_tx_bytes.saturating_sub(pg.total_tx_bytes) as f64;
-            let dgm = gs.total_game_pkts.saturating_sub(pg.total_game_pkts) as f64;
-            ((drx / dt) as u64, (dtx / dt) as u64, (dgm / dt) as u64, dt)
-        } else {
-            (0, 0, 0, 1.0)
-        };
+        let (dl_bps, ul_bps, rx_pps, tx_pps, game_pps, drop_pps, dt) =
+            if let Some((pg, pt)) = self.prev_global {
+                let dt = (now_mono_s - pt).max(0.1);
+                let drx_b = gs.total_rx_bytes.saturating_sub(pg.total_rx_bytes) as f64;
+                let dtx_b = gs.total_tx_bytes.saturating_sub(pg.total_tx_bytes) as f64;
+                let drx_p = gs.total_rx_pkts.saturating_sub(pg.total_rx_pkts) as f64;
+                let dtx_p = gs.total_tx_pkts.saturating_sub(pg.total_tx_pkts) as f64;
+                let dgm = gs.total_game_pkts.saturating_sub(pg.total_game_pkts) as f64;
+                let ddr = gs
+                    .total_dl_dropped
+                    .saturating_add(gs.total_ul_dropped)
+                    .saturating_sub(pg.total_dl_dropped.saturating_add(pg.total_ul_dropped))
+                    as f64;
+                (
+                    (drx_b / dt) as u64,
+                    (dtx_b / dt) as u64,
+                    (drx_p / dt) as u64,
+                    (dtx_p / dt) as u64,
+                    (dgm / dt) as u64,
+                    (ddr / dt) as u64,
+                    dt,
+                )
+            } else {
+                (0, 0, 0, 0, 0, 0, 1.0)
+            };
         self.prev_global = Some((*gs, now_mono_s));
 
-        // Build per-client rows sorted by live total rate DESC, then cumulative bytes DESC.
+        if dl_bps > self.peak_dl_bps {
+            self.peak_dl_bps = dl_bps;
+        }
+        if ul_bps > self.peak_ul_bps {
+            self.peak_ul_bps = ul_bps;
+        }
+        if game_pps > self.peak_game_pps {
+            self.peak_game_pps = game_pps;
+        }
+
+        if self.history.len() >= HISTORY_CAP {
+            self.history.pop_front();
+        }
+        self.history.push_back(HistPoint {
+            dl_kbps: (dl_bps.saturating_mul(8)) / 1000,
+            ul_kbps: (ul_bps.saturating_mul(8)) / 1000,
+            game_pps,
+            drop_pps,
+        });
+
+        let game_active = cfg.game_prio_enabled != 0
+            && gs.last_game_ns > 0
+            && gs.last_now_ns.saturating_sub(gs.last_game_ns) < GAME_ACTIVE_WINDOW_NS;
+
+        let eff_dl_cap = if cfg.dl_rate_bps > 0 && game_active {
+            let keep = 100u64.saturating_sub(cfg.game_reserve_pct.min(50) as u64);
+            (cfg.dl_rate_bps * keep) / 100
+        } else {
+            cfg.dl_rate_bps
+        };
+        let eff_ul_cap = if cfg.ul_rate_bps > 0 && game_active {
+            let keep = 100u64.saturating_sub(cfg.game_reserve_pct.min(50) as u64);
+            (cfg.ul_rate_bps * keep) / 100
+        } else {
+            cfg.ul_rate_bps
+        };
+
         struct Row {
             ip_u32: u32,
             rx_bps: u64,
             tx_bps: u64,
+            rx_pps: u64,
+            tx_pps: u64,
             game_pps: u64,
+            ago_s: u64,
             st: ClientState,
             pol: ClientPolicy,
         }
         let mut rows = Vec::with_capacity(clients.len());
         let mut next_prev = HashMap::with_capacity(clients.len());
         for &(ip_u32, st) in clients {
-            let (rx_bps, tx_bps, gpps) = if let Some(&(prx, ptx, pgm)) = self.prev_clients.get(&ip_u32) {
-                (
-                    (st.rx_bytes.saturating_sub(prx) as f64 / dt) as u64,
-                    (st.tx_bytes.saturating_sub(ptx) as f64 / dt) as u64,
-                    (st.game_pkts.saturating_sub(pgm) as f64 / dt) as u64,
-                )
-            } else {
-                (0, 0, 0)
-            };
-            next_prev.insert(ip_u32, (st.rx_bytes, st.tx_bytes, st.game_pkts));
+            let (rx_bps, tx_bps, crx_pps, ctx_pps, gpps) =
+                if let Some(&(prx, ptx, prxp, ptxp, pgm)) = self.prev_clients.get(&ip_u32) {
+                    (
+                        (st.rx_bytes.saturating_sub(prx) as f64 / dt) as u64,
+                        (st.tx_bytes.saturating_sub(ptx) as f64 / dt) as u64,
+                        (st.rx_pkts.saturating_sub(prxp) as f64 / dt) as u64,
+                        (st.tx_pkts.saturating_sub(ptxp) as f64 / dt) as u64,
+                        (st.game_pkts.saturating_sub(pgm) as f64 / dt) as u64,
+                    )
+                } else {
+                    (0, 0, 0, 0, 0)
+                };
+            next_prev.insert(
+                ip_u32,
+                (st.rx_bytes, st.tx_bytes, st.rx_pkts, st.tx_pkts, st.game_pkts),
+            );
             let pol = policies.get(&ip_u32).copied().unwrap_or_default();
+            let ago_s = if gs.last_now_ns > st.last_seen_ns {
+                (gs.last_now_ns - st.last_seen_ns) / 1_000_000_000
+            } else {
+                0
+            };
             rows.push(Row {
                 ip_u32,
                 rx_bps,
                 tx_bps,
+                rx_pps: crx_pps,
+                tx_pps: ctx_pps,
                 game_pps: gpps,
+                ago_s,
                 st,
                 pol,
             });
@@ -85,26 +175,64 @@ impl RateTracker {
                 .then_with(|| (b.st.rx_bytes + b.st.tx_bytes).cmp(&(a.st.rx_bytes + a.st.tx_bytes)))
         });
 
-        let mut out = String::with_capacity(1024 + rows.len() * 192);
+        let mut out = String::with_capacity(2048 + self.history.len() * 32 + rows.len() * 240);
         let _ = write!(
             out,
-            "{{\"ts\":{ts},\"uptime_s\":{uptime_s},\"pid\":{},\"iface\":\"{iface}\",\"config\":{{\"enabled\":{},\"dl_rate_bps\":{},\"ul_rate_bps\":{},\"game_prio\":{},\"game_reserve_pct\":{},\"burst_ms\":{}}},\"global\":{{\"dl_bps\":{dl_bps},\"ul_bps\":{ul_bps},\"game_pps\":{game_pps},\"rx_bytes\":{},\"tx_bytes\":{},\"rx_pkts\":{},\"tx_pkts\":{},\"game_pkts\":{},\"dl_dropped\":{},\"ul_dropped\":{},\"bypassed_local\":{}}},\"clients\":[",
+            "{{\"ts\":{ts},\"uptime_s\":{uptime_s},\"pid\":{},\"iface\":\"{iface}\",\"config\":{{\"enabled\":{},\"dl_rate_bps\":{},\"ul_rate_bps\":{},\"eff_dl_bps\":{eff_dl_cap},\"eff_ul_bps\":{eff_ul_cap},\"game_prio\":{},\"game_reserve_pct\":{},\"game_active\":{},\"burst_ms\":{}}},\"global\":{{\"dl_bps\":{dl_bps},\"ul_bps\":{ul_bps},\"peak_dl_bps\":{},\"peak_ul_bps\":{},\"rx_pps\":{rx_pps},\"tx_pps\":{tx_pps},\"game_pps\":{game_pps},\"peak_game_pps\":{},\"drop_pps\":{drop_pps},\"rx_bytes\":{},\"tx_bytes\":{},\"rx_pkts\":{},\"tx_pkts\":{},\"game_pkts\":{},\"game_bytes\":{},\"ack_pkts\":{},\"dl_dropped\":{},\"ul_dropped\":{},\"per_ip_dl_dropped\":{},\"per_ip_ul_dropped\":{},\"global_dl_dropped\":{},\"global_ul_dropped\":{},\"bypassed_local\":{}}},\"proto\":{{\"tcp_bytes\":{},\"tcp_pkts\":{},\"udp_bytes\":{},\"udp_pkts\":{},\"icmp_pkts\":{}}},\"tiers\":{{\"p0_bytes\":{},\"p0_pkts\":{},\"p1_bytes\":{},\"p1_pkts\":{},\"p2_bytes\":{},\"p2_pkts\":{}}},\"pkt_sizes\":{{\"tiny\":{},\"small\":{},\"med\":{},\"large\":{}}},\"history\":[",
             std::process::id(),
             cfg.enabled,
             cfg.dl_rate_bps,
             cfg.ul_rate_bps,
             cfg.game_prio_enabled,
             cfg.game_reserve_pct,
+            if game_active { "true" } else { "false" },
             cfg.burst_horizon_ns / 1_000_000,
+            self.peak_dl_bps,
+            self.peak_ul_bps,
+            self.peak_game_pps,
             gs.total_rx_bytes,
             gs.total_tx_bytes,
             gs.total_rx_pkts,
             gs.total_tx_pkts,
             gs.total_game_pkts,
+            gs.total_game_bytes,
+            gs.total_ack_pkts,
             gs.total_dl_dropped,
             gs.total_ul_dropped,
+            gs.per_ip_dl_dropped,
+            gs.per_ip_ul_dropped,
+            gs.global_dl_dropped,
+            gs.global_ul_dropped,
             gs.total_bypassed_local,
+            gs.tcp_bytes,
+            gs.tcp_pkts,
+            gs.udp_bytes,
+            gs.udp_pkts,
+            gs.icmp_pkts,
+            gs.p0_bytes,
+            gs.p0_pkts,
+            gs.p1_bytes,
+            gs.p1_pkts,
+            gs.p2_bytes,
+            gs.p2_pkts,
+            gs.sz_tiny_pkts,
+            gs.sz_small_pkts,
+            gs.sz_med_pkts,
+            gs.sz_large_pkts,
         );
+
+        for (i, pt) in self.history.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "[{},{},{},{}]",
+                pt.dl_kbps, pt.ul_kbps, pt.game_pps, pt.drop_pps
+            );
+        }
+        out.push_str("],\"clients\":[");
+
         for (i, r) in rows.iter().take(64).enumerate() {
             if i > 0 {
                 out.push(',');
@@ -117,17 +245,25 @@ impl RateTracker {
             };
             let _ = write!(
                 out,
-                "{{\"ip\":\"{ip}\",\"prio\":\"{prio_str}\",\"dl_cap_bps\":{},\"ul_cap_bps\":{},\"rx_bps\":{},\"tx_bps\":{},\"game_pps\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"game_pkts\":{},\"dl_dropped\":{},\"ul_dropped\":{}}}",
+                "{{\"ip\":\"{ip}\",\"prio\":\"{prio_str}\",\"dl_cap_bps\":{},\"ul_cap_bps\":{},\"rx_bps\":{},\"tx_bps\":{},\"rx_pps\":{},\"tx_pps\":{},\"game_pps\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"rx_pkts\":{},\"tx_pkts\":{},\"game_pkts\":{},\"game_bytes\":{},\"tcp_pkts\":{},\"udp_pkts\":{},\"dl_dropped\":{},\"ul_dropped\":{},\"ago_s\":{}}}",
                 r.pol.dl_rate_bps,
                 r.pol.ul_rate_bps,
                 r.rx_bps,
                 r.tx_bps,
+                r.rx_pps,
+                r.tx_pps,
                 r.game_pps,
                 r.st.rx_bytes,
                 r.st.tx_bytes,
+                r.st.rx_pkts,
+                r.st.tx_pkts,
                 r.st.game_pkts,
+                r.st.game_bytes,
+                r.st.tcp_pkts,
+                r.st.udp_pkts,
                 r.st.dl_dropped,
                 r.st.ul_dropped,
+                r.ago_s,
             );
         }
         out.push_str("]}\n");

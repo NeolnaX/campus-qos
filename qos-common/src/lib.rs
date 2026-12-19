@@ -65,6 +65,9 @@ pub struct ClientState {
     pub dl_dropped: u64,
     pub ul_dropped: u64,
     pub game_pkts: u64,
+    pub game_bytes: u64,
+    pub tcp_pkts: u64,
+    pub udp_pkts: u64,
     pub last_seen_ns: u64,
 }
 
@@ -79,9 +82,35 @@ pub struct GlobalState {
     pub total_rx_pkts: u64,
     pub total_tx_pkts: u64,
     pub total_game_pkts: u64,
+    pub total_game_bytes: u64,
+    pub total_ack_pkts: u64,
     pub total_dl_dropped: u64,
     pub total_ul_dropped: u64,
+    pub per_ip_dl_dropped: u64,
+    pub per_ip_ul_dropped: u64,
+    pub global_dl_dropped: u64,
+    pub global_ul_dropped: u64,
     pub total_bypassed_local: u64,
+    // Protocol breakdown
+    pub tcp_bytes: u64,
+    pub tcp_pkts: u64,
+    pub udp_bytes: u64,
+    pub udp_pkts: u64,
+    pub icmp_pkts: u64,
+    // Priority tier breakdown (P0 gaming/voice/ack, P1 normal, P2 low-prio bulk)
+    pub p0_bytes: u64,
+    pub p0_pkts: u64,
+    pub p1_bytes: u64,
+    pub p1_pkts: u64,
+    pub p2_bytes: u64,
+    pub p2_pkts: u64,
+    // Packet size histogram (<=128B, 129-512B, 513-1024B, >1024B)
+    pub sz_tiny_pkts: u64,
+    pub sz_small_pkts: u64,
+    pub sz_med_pkts: u64,
+    pub sz_large_pkts: u64,
+    // Latest monotonic clock seen in eBPF (for game_active calculation in userspace)
+    pub last_now_ns: u64,
 }
 
 #[cfg(feature = "user")]
@@ -107,7 +136,6 @@ pub fn pkt_time_ns(pkt_len: u64, rate_bps: u64) -> u64 {
 #[inline(always)]
 pub fn is_gaming_port(proto: u8, port: u16) -> bool {
     if proto == 17 {
-        // DNS, STUN/Voice, Valve SDR/Steam/Deadlock/CS2, Riot/Valorant/LoL, Vivox, ACE/Mobile
         port == 53
             || (port >= 3478 && port <= 3479)
             || (port >= 5000 && port <= 5500)
@@ -115,7 +143,6 @@ pub fn is_gaming_port(proto: u8, port: u16) -> bool {
             || (port >= 10000 && port <= 10100)
             || (port >= 27000 && port <= 27200)
     } else if proto == 6 {
-        // Riot/Valorant XMPP & Auth, Tencent ACE/WeGame control
         port == 2099
             || port == 5222
             || port == 5223
@@ -132,18 +159,17 @@ mod tests {
 
     #[test]
     fn pkt_time_ns_math_is_accurate() {
-        // 1500 bytes at 10 MB/s (10_000_000 B/s) => 150_000 ns (150 us)
         assert_eq!(pkt_time_ns(1500, 10_000_000), 150_000);
         assert_eq!(pkt_time_ns(1500, 0), 0);
     }
 
     #[test]
     fn gaming_port_classifier_matches_valorant_deadlock_and_dns() {
-        assert!(is_gaming_port(17, 27032)); // Deadlock / Valve SDR
-        assert!(is_gaming_port(17, 7500));  // Valorant game server
-        assert!(is_gaming_port(17, 53));    // DNS
-        assert!(is_gaming_port(6, 5223));   // Riot XMPP
-        assert!(is_gaming_port(6, 10012));  // Tencent ACE
+        assert!(is_gaming_port(17, 27032));
+        assert!(is_gaming_port(17, 7500));
+        assert!(is_gaming_port(17, 53));
+        assert!(is_gaming_port(6, 5223));
+        assert!(is_gaming_port(6, 10012));
         assert!(!is_gaming_port(6, 443));
         assert!(!is_gaming_port(6, 80));
     }
