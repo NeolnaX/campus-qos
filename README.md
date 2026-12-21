@@ -1,10 +1,10 @@
 # campus-qos
 
-Zero-overhead **Rust + Aya eBPF TCX QoS & Gaming Accelerator** for OpenWrt / Linux 6.18+ routers.
+**Rust + Aya eBPF clsact (SchedClassifier) QoS & Gaming Accelerator** for OpenWrt / Linux 6.18+ routers (per-packet classifier; see benchmarks).
 
 ## Highlights
 
-- **Pre-NAT Dual-Direction `br-lan` TCX Attachment**:
+- **Pre-NAT Dual-Direction `br-lan` clsact (SchedClassifier) Attachment**:
   - `qos_lan_egress` (Router → LAN): exact per-IP download shaping + live RX telemetry.
   - `qos_lan_ingress` (LAN → Router): exact per-IP upload shaping + live TX telemetry.
   - Works identically across Single-WAN, Dual-WAN (`dual_split`), PPPoE, NetKeeper, and Wi-Fi WISP with zero `IFB` virtual interface bounce.
