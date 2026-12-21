@@ -18,6 +18,8 @@ pub struct QosEbpfEngine {
 
 impl QosEbpfEngine {
     pub fn load_and_attach(obj_path: &Path, iface: &str, policy: &LoadedPolicy) -> Result<Self, String> {
+        // Attaches SchedClassifier programs via the clsact qdisc (TcAttachType::Ingress/Egress),
+        // rather than direct TCX links, so multiple TC classifiers coexist cleanly on br-lan.
         let bytes = fs::read(obj_path)
             .map_err(|e| format!("failed to read eBPF object {}: {e}", obj_path.display()))?;
         let mut loader = EbpfLoader::new();
@@ -41,7 +43,7 @@ impl QosEbpfEngine {
             prog.load()
                 .map_err(|e| format!("verifier rejected qos_lan_egress: {e}"))?;
             prog.attach(iface, TcAttachType::Egress)
-                .map_err(|e| format!("attach TC egress on {iface} failed: {e}"))?;
+                .map_err(|e| format!("attach clsact egress on {iface} failed: {e}"))?;
         }
 
         // Attach ingress (LAN -> router upload shaping + gaming fast-lane + stats)
@@ -54,7 +56,7 @@ impl QosEbpfEngine {
             prog.load()
                 .map_err(|e| format!("verifier rejected qos_lan_ingress: {e}"))?;
             prog.attach(iface, TcAttachType::Ingress)
-                .map_err(|e| format!("attach TC ingress on {iface} failed: {e}"))?;
+                .map_err(|e| format!("attach clsact ingress on {iface} failed: {e}"))?;
         }
 
         let mut engine = Self {
