@@ -11,6 +11,7 @@ pub const SKB_MARK_MEDIA_LIVE: u32 = 0x0100_0000;
 pub const DEFAULT_BURST_HORIZON_NS: u64 = 30_000_000; // 30 ms max EDT horizon
 pub const DEFAULT_GAME_RESERVE_PCT: u32 = 15; // 15% bulk headroom when gaming active
 pub const GAME_ACTIVE_WINDOW_NS: u64 = 3_000_000_000; // 3 s hold window after last game pkt
+pub const GAME_ACTIVE_MIN_PPS: u32 = 20;
 pub const QOS_EBPF_ABI_VERSION: u32 = 2;
 
 #[repr(C)]
@@ -55,6 +56,13 @@ pub struct GlobalClock {
     pub ul_last_ns: u64,
     pub last_game_ns: u64,
     pub last_now_ns: u64,
+}
+
+/// Per-flow EDT virtual clock for isolating heavy bulk flows before global ceiling enforcement.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlowClock {
+    pub last_ns: u64,
 }
 
 #[repr(C)]
@@ -139,6 +147,8 @@ unsafe impl aya::Pod for GlobalConfig {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for GlobalClock {}
 #[cfg(feature = "user")]
+unsafe impl aya::Pod for FlowClock {}
+#[cfg(feature = "user")]
 unsafe impl aya::Pod for ClientPolicy {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for ClientState {}
@@ -193,6 +203,56 @@ pub fn is_gaming_port(proto: u8, port: u16) -> bool {
     is_realtime_game_port(proto, port)
 }
 
+/// Pure P0 fast-lane classifier shared between eBPF and host unit tests.
+#[inline(always)]
+pub fn classify_p0_packet(
+    proto: u8,
+    payload_hint: u16,
+    sport: u16,
+    dport: u16,
+    client_prio: u32,
+    custom_port_hit: bool,
+) -> bool {
+    if client_prio == PRIO_GAMING_VIP {
+        return true;
+    }
+    if proto == 1 || proto == 58 {
+        return true;
+    }
+    if proto == 17 {
+        if is_gaming_port(17, sport) || is_gaming_port(17, dport) || custom_port_hit {
+            return true;
+        }
+        if payload_hint <= 320 && sport != 443 && dport != 443 {
+            return true;
+        }
+        return false;
+    }
+    if proto == 6 {
+        if payload_hint <= 72 {
+            return true;
+        }
+        if is_gaming_port(6, sport) || is_gaming_port(6, dport) || custom_port_hit {
+            return true;
+        }
+    }
+    false
+}
+
+/// Updates a per-CPU 1-second real-game PPS window and returns `true` only once the
+/// packet rate in the current second reaches `GAME_ACTIVE_MIN_PPS`.
+#[inline(always)]
+pub fn record_game_pps_window(win_sec: &mut u64, pps: &mut u32, now_ns: u64) -> bool {
+    let cur_sec = now_ns / 1_000_000_000;
+    if *win_sec != cur_sec {
+        *win_sec = cur_sec;
+        *pps = 1;
+    } else {
+        *pps = pps.saturating_add(1);
+    }
+    *pps >= GAME_ACTIVE_MIN_PPS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +275,37 @@ mod tests {
         assert!(is_gaming_port(6, 10012));
         assert!(!is_gaming_port(6, 443));
         assert!(!is_gaming_port(6, 80));
+    }
+
+    #[test]
+    fn classify_p0_udp_7500_requires_min_pps_for_game_active() {
+        let mut win_sec = 0u64;
+        let mut pps = 0u32;
+        let mut last_game_ns = 0u64;
+        let base_ns = 10_000_000_000u64;
+
+        // Single UDP dport 7500 packet: classified as P0, but must NOT trigger game_active.
+        assert!(classify_p0_packet(17, 120, 50000, 7500, PRIO_NORMAL, false));
+        assert!(is_realtime_game_port(17, 7500));
+        if record_game_pps_window(&mut win_sec, &mut pps, base_ns) {
+            last_game_ns = base_ns;
+        }
+        assert_eq!(last_game_ns, 0, "single UDP 7500 packet must not set game_active");
+
+        // 25 consecutive UDP dport 7500 packets within 1 second: must set game_active.
+        win_sec = 0;
+        pps = 0;
+        last_game_ns = 0;
+        for i in 0..25u64 {
+            let ts = base_ns + i * 20_000_000; // 50 pps within the same 1s window
+            assert!(classify_p0_packet(17, 120, 50000, 7500, PRIO_NORMAL, false));
+            if record_game_pps_window(&mut win_sec, &mut pps, ts) {
+                last_game_ns = ts;
+            }
+        }
+        assert!(
+            last_game_ns > 0 && (base_ns + 500_000_000).saturating_sub(last_game_ns) < GAME_ACTIVE_WINDOW_NS,
+            "25 consecutive UDP 7500 packets must set game_active"
+        );
     }
 }

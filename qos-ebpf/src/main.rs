@@ -13,9 +13,10 @@ use aya_ebpf::{
     programs::TcContext,
 };
 use qos_common::{
-    custom_port_key, is_gaming_port, is_realtime_game_port, pkt_time_ns, ClientPolicy,
-    ClientState, GlobalClock, GlobalConfig, GlobalState, DEFAULT_BURST_HORIZON_NS,
-    GAME_ACTIVE_WINDOW_NS, PRIO_BULK_LOW, PRIO_GAMING_VIP, SKB_MARK_MEDIA_LIVE,
+    classify_p0_packet, custom_port_key, is_realtime_game_port, pkt_time_ns,
+    record_game_pps_window, ClientPolicy, ClientState, FlowClock, GlobalClock, GlobalConfig,
+    GlobalState, DEFAULT_BURST_HORIZON_NS, GAME_ACTIVE_WINDOW_NS, PRIO_BULK_LOW, PRIO_GAMING_VIP,
+    SKB_MARK_MEDIA_LIVE,
 };
 
 // Return TCX_NEXT (-1 == TC_ACT_UNSPEC) so co-resident TCX programs on br-lan
@@ -30,11 +31,27 @@ const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 const IPPROTO_ICMPV6: u8 = 58;
 
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct QosScratch {
+    pub flow_buf: [u8; 16],
+    pub game_sec: u64,
+}
+
 #[map]
 static GLOBAL_CFG: Array<GlobalConfig> = Array::with_max_entries(1, 0);
 
 #[map]
 static GLOBAL_CLOCK: Array<GlobalClock> = Array::with_max_entries(1, 0);
+
+#[map]
+static GAME_PPS: PerCpuArray<u32> = PerCpuArray::with_max_entries(1, 0);
+
+#[map]
+static SCRATCH: PerCpuArray<QosScratch> = PerCpuArray::with_max_entries(1, 0);
+
+#[map]
+static FLOW_CLOCK: LruHashMap<u32, FlowClock> = LruHashMap::with_max_entries(4096, 0);
 
 #[map]
 static GLOBAL_STATS: PerCpuArray<GlobalState> = PerCpuArray::with_max_entries(1, 0);
@@ -83,36 +100,9 @@ fn matches_custom_port(proto: u8, sport: u16, dport: u16) -> bool {
 
 #[inline(always)]
 fn classify_p0(proto: u8, payload_hint: u16, sport: u16, dport: u16, client_prio: u32) -> bool {
-    if client_prio == PRIO_GAMING_VIP {
-        return true;
-    }
-    if proto == IPPROTO_ICMP || proto == IPPROTO_ICMPV6 {
-        return true;
-    }
-    if proto == IPPROTO_UDP {
-        if is_gaming_port(IPPROTO_UDP, sport)
-            || is_gaming_port(IPPROTO_UDP, dport)
-            || matches_custom_port(IPPROTO_UDP, sport, dport)
-        {
-            return true;
-        }
-        if payload_hint <= 320 && sport != 443 && dport != 443 {
-            return true;
-        }
-        return false;
-    }
-    if proto == IPPROTO_TCP {
-        if payload_hint <= 72 {
-            return true;
-        }
-        if is_gaming_port(IPPROTO_TCP, sport)
-            || is_gaming_port(IPPROTO_TCP, dport)
-            || matches_custom_port(IPPROTO_TCP, sport, dport)
-        {
-            return true;
-        }
-    }
-    false
+    let custom_hit = (proto == IPPROTO_UDP || proto == IPPROTO_TCP)
+        && matches_custom_port(proto, sport, dport);
+    classify_p0_packet(proto, payload_hint, sport, dport, client_prio, custom_hit)
 }
 
 #[inline(always)]
@@ -214,6 +204,103 @@ fn insert_client_state(client_ip: u32, now: u64) {
         ..Default::default()
     };
     let _ = CLIENT_STATE.insert(&client_ip, &init, 0);
+}
+
+/// Records one real-game packet into the per-CPU 1-second PPS window and updates
+/// `GLOBAL_CLOCK.last_game_ns` only once sustained game traffic reaches `GAME_ACTIVE_MIN_PPS`.
+#[inline(never)]
+fn record_real_game_pkt(now: u64) {
+    let Some(sc_ptr) = SCRATCH.get_ptr_mut(0) else {
+        return;
+    };
+    let Some(pps_ptr) = GAME_PPS.get_ptr_mut(0) else {
+        return;
+    };
+    let active = unsafe { record_game_pps_window(&mut (*sc_ptr).game_sec, &mut *pps_ptr, now) };
+    if active {
+        if let Some(clk_ptr) = GLOBAL_CLOCK.get_ptr_mut(0) {
+            unsafe {
+                atomic_store_u64(&mut (*clk_ptr).last_game_ns, now);
+            }
+        }
+    }
+}
+
+/// Computes FNV-1a 32-bit hash over the first 13 bytes of `SCRATCH.flow_buf`.
+#[inline(never)]
+fn hash_flow_scratch_buf() -> u32 {
+    let Some(sc_ptr) = SCRATCH.get_ptr(0) else {
+        return 1;
+    };
+    let mut h: u32 = 0x811c_9dc5;
+    let mut i = 0usize;
+    while i < 13 {
+        let b = unsafe { core::ptr::read_volatile(&(*sc_ptr).flow_buf[i]) };
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+/// Stages an IPv4 5-tuple into per-CPU `SCRATCH.flow_buf` (avoiding stack growth) and hashes it.
+#[inline(never)]
+fn hash_ipv4_flow(proto: u8, src_ip: u32, dst_ip: u32, sport: u16, dport: u16) -> u32 {
+    let Some(sc_ptr) = SCRATCH.get_ptr_mut(0) else {
+        return 1;
+    };
+    unsafe {
+        let buf = &mut (*sc_ptr).flow_buf;
+        buf[0] = proto;
+        buf[1] = (src_ip >> 24) as u8;
+        buf[2] = (src_ip >> 16) as u8;
+        buf[3] = (src_ip >> 8) as u8;
+        buf[4] = src_ip as u8;
+        buf[5] = (dst_ip >> 24) as u8;
+        buf[6] = (dst_ip >> 16) as u8;
+        buf[7] = (dst_ip >> 8) as u8;
+        buf[8] = dst_ip as u8;
+        buf[9] = (sport >> 8) as u8;
+        buf[10] = sport as u8;
+        buf[11] = (dport >> 8) as u8;
+        buf[12] = dport as u8;
+    }
+    hash_flow_scratch_buf()
+}
+
+/// Runs per-flow EDT virtual-clock check against `FLOW_CLOCK` before global cap enforcement.
+#[inline(never)]
+fn check_flow_edt(
+    fhash: u32,
+    now: u64,
+    pkt_len: u64,
+    rate_bps: u64,
+    horizon_ns: u64,
+) -> u32 {
+    let fc_ptr = match FLOW_CLOCK.get_ptr_mut(&fhash) {
+        Some(p) => p,
+        None => {
+            let init = FlowClock { last_ns: 0 };
+            let _ = FLOW_CLOCK.insert(&fhash, &init, 0);
+            match FLOW_CLOCK.get_ptr_mut(&fhash) {
+                Some(p) => p,
+                None => return EDT_PASS,
+            }
+        }
+    };
+    unsafe {
+        edt_check_and_advance(
+            &mut (*fc_ptr).last_ns as *mut u64,
+            now,
+            pkt_len,
+            rate_bps,
+            horizon_ns,
+        )
+    }
 }
 
 /// Marks IPv4 ECN CE (0x03) on ECT(0)/ECT(1) packets with incremental L3 checksum update.
@@ -368,13 +455,32 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
         (0, 0)
     };
 
+    let client_ip = if is_download {
+        read_be32(&hdr, ETH_HDR_LEN + 36)
+    } else {
+        read_be32(&hdr, ETH_HDR_LEN + 20)
+    };
+    let (client_prio, client_rate) = match CLIENT_POLICY.get_ptr(&client_ip) {
+        Some(p) => unsafe {
+            (
+                (*p).priority,
+                if is_download {
+                    (*p).dl_rate_bps
+                } else {
+                    (*p).ul_rate_bps
+                },
+            )
+        },
+        None => (0, 0),
+    };
+
     let game_prio_enabled = unsafe { (*cfg_ptr).game_prio_enabled };
-    let is_p0 = game_prio_enabled != 0 && classify_p0(proto, ip_equiv_len, sport, dport, 0);
+    let is_p0 = game_prio_enabled != 0 && classify_p0(proto, ip_equiv_len, sport, dport, client_prio);
     let is_media = !is_p0 && ((unsafe { (*ctx.skb.skb).mark } & SKB_MARK_MEDIA_LIVE) != 0);
     let is_pure_tcp_ack = !is_non_initial_frag && proto == IPPROTO_TCP && payload_len <= 32;
     let is_real_game = !is_non_initial_frag
         && !is_pure_tcp_ack
-        && is_real_game_traffic(proto, sport, dport, 0);
+        && is_real_game_traffic(proto, sport, dport, client_prio);
 
     unsafe {
         atomic_store_u64(&mut (*clk_ptr).last_now_ns, now);
@@ -413,18 +519,77 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
             } else if is_real_game {
                 (*gs_ptr).total_game_pkts += 1;
                 (*gs_ptr).total_game_bytes += pkt_len;
-                atomic_store_u64(&mut (*clk_ptr).last_game_ns, now);
+                record_real_game_pkt(now);
             }
-            return TC_ACT_OK;
         } else if is_media {
             (*gs_ptr).media_pkts += 1;
             (*gs_ptr).media_bytes += pkt_len;
             (*gs_ptr).p1_pkts += 1;
             (*gs_ptr).p1_bytes += pkt_len;
+        } else if client_prio == PRIO_BULK_LOW {
+            (*gs_ptr).p2_pkts += 1;
+            (*gs_ptr).p2_bytes += pkt_len;
         } else {
             (*gs_ptr).p1_pkts += 1;
             (*gs_ptr).p1_bytes += pkt_len;
         }
+    }
+
+    // 1. IPv6 per-client explicit bandwidth cap (keyed by low 32 bits of client IPv6 address).
+    let mut ecn_marked = false;
+    let burst_horizon_ns = unsafe { (*cfg_ptr).burst_horizon_ns };
+    if client_rate > 0 && !is_pure_tcp_ack {
+        let cs_ptr = match CLIENT_STATE.get_ptr_mut(&client_ip) {
+            Some(p) => Some(p),
+            None => {
+                insert_client_state(client_ip, now);
+                CLIENT_STATE.get_ptr_mut(&client_ip)
+            }
+        };
+        if let Some(cs_ptr) = cs_ptr {
+            let verdict = unsafe {
+                if is_download {
+                    edt_check_and_advance(
+                        &mut (*cs_ptr).dl_last_ns as *mut u64,
+                        now,
+                        pkt_len,
+                        client_rate,
+                        burst_horizon_ns,
+                    )
+                } else {
+                    edt_check_and_advance(
+                        &mut (*cs_ptr).ul_last_ns as *mut u64,
+                        now,
+                        pkt_len,
+                        client_rate,
+                        burst_horizon_ns,
+                    )
+                }
+            };
+            if verdict == EDT_DROP {
+                unsafe {
+                    if is_download {
+                        atomic_add_u64(&mut (*cs_ptr).dl_dropped, 1);
+                        (*gs_ptr).total_dl_dropped += 1;
+                        (*gs_ptr).per_ip_dl_dropped += 1;
+                    } else {
+                        atomic_add_u64(&mut (*cs_ptr).ul_dropped, 1);
+                        (*gs_ptr).total_ul_dropped += 1;
+                        (*gs_ptr).per_ip_ul_dropped += 1;
+                    }
+                }
+                return TC_ACT_SHOT;
+            } else if verdict == EDT_MARK_ECN {
+                if unsafe { (*cfg_ptr).ecn_enabled } != 0 && try_mark_ipv6_ecn(ctx, b1) {
+                    ecn_marked = true;
+                    unsafe { (*gs_ptr).total_ecn_marked += 1 };
+                }
+            }
+        }
+    }
+
+    if is_p0 {
+        return TC_ACT_OK;
     }
 
     let mut global_rate = unsafe {
@@ -442,13 +607,19 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
         if game_active && !is_media {
             let reserve_cfg = unsafe { (*cfg_ptr).game_reserve_pct };
             let reserve = if reserve_cfg > 50 { 50 } else { reserve_cfg } as u64;
-            let keep = 100u64.saturating_sub(reserve);
+            let extra_low = if client_prio == PRIO_BULK_LOW {
+                15u64
+            } else {
+                0u64
+            };
+            let keep = 100u64.saturating_sub((reserve + extra_low).min(70));
             global_rate = (global_rate * keep) / 100;
             if global_rate < 125_000 {
                 global_rate = 125_000;
             }
+        } else if !is_media && client_prio == PRIO_BULK_LOW {
+            global_rate = (global_rate * 80) / 100;
         }
-        let burst_horizon_ns = unsafe { (*cfg_ptr).burst_horizon_ns };
         let eff_horizon = if is_media {
             burst_horizon_ns.saturating_mul(2)
         } else {
@@ -485,7 +656,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
             }
             return TC_ACT_SHOT;
         } else if verdict == EDT_MARK_ECN {
-            if unsafe { (*cfg_ptr).ecn_enabled } != 0 && try_mark_ipv6_ecn(ctx, b1) {
+            if !ecn_marked && unsafe { (*cfg_ptr).ecn_enabled } != 0 && try_mark_ipv6_ecn(ctx, b1) {
                 unsafe { (*gs_ptr).total_ecn_marked += 1 };
             }
         }
@@ -665,7 +836,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
                 atomic_add_u64(&mut (*cs_ptr).game_bytes, pkt_len);
                 (*gs_ptr).total_game_pkts += 1;
                 (*gs_ptr).total_game_bytes += pkt_len;
-                atomic_store_u64(&mut (*clk_ptr).last_game_ns, now);
+                record_real_game_pkt(now);
             }
         } else if is_media {
             (*gs_ptr).media_pkts += 1;
@@ -769,6 +940,31 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         } else {
             burst_horizon_ns
         };
+
+        // 2b. Per-flow EDT isolation layer (non-P0): prevents a single elephant flow from
+        //     starving sibling flows before global ceiling enforcement.
+        let fhash = hash_ipv4_flow(proto, src_ip, dst_ip, sport, dport);
+        let flow_verdict = check_flow_edt(fhash, now, pkt_len, global_rate, eff_horizon);
+        if flow_verdict == EDT_DROP {
+            unsafe {
+                if is_download {
+                    atomic_add_u64(&mut (*cs_ptr).dl_dropped, 1);
+                    (*gs_ptr).total_dl_dropped += 1;
+                    (*gs_ptr).global_dl_dropped += 1;
+                } else {
+                    atomic_add_u64(&mut (*cs_ptr).ul_dropped, 1);
+                    (*gs_ptr).total_ul_dropped += 1;
+                    (*gs_ptr).global_ul_dropped += 1;
+                }
+            }
+            return TC_ACT_SHOT;
+        } else if flow_verdict == EDT_MARK_ECN {
+            if !ecn_marked && unsafe { (*cfg_ptr).ecn_enabled } != 0 && try_mark_ipv4_ecn(ctx, ver_ihl, tos) {
+                ecn_marked = true;
+                unsafe { (*gs_ptr).total_ecn_marked += 1 };
+            }
+        }
+
         let verdict = unsafe {
             if is_download {
                 edt_check_and_advance(
