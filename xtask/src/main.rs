@@ -14,13 +14,15 @@ fn build_ebpf(release: bool) -> Result<(), String> {
     let ebpf_dir = root.join("qos-ebpf");
     let toolchain = env::var("EBPF_TOOLCHAIN").unwrap_or_else(|_| "nightly-2025-12-01".to_string());
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(&ebpf_dir).args([
-        &format!("+{toolchain}"),
-        "build",
-        "--target=bpfel-unknown-none",
-        "-Z",
-        "build-std=core",
-    ]);
+    cmd.current_dir(&ebpf_dir)
+        .env("RUSTFLAGS", "-C target-cpu=v3")
+        .args([
+            &format!("+{toolchain}"),
+            "build",
+            "--target=bpfel-unknown-none",
+            "-Z",
+            "build-std=core",
+        ]);
     if release {
         cmd.arg("--release");
     }

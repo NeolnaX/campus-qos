@@ -1,5 +1,9 @@
 #![no_std]
 #![no_main]
+#![feature(core_intrinsics)]
+#![allow(internal_features)]
+
+use core::intrinsics::{atomic_cxchg, atomic_xadd, AtomicOrdering};
 
 use aya_ebpf::{
     bindings::TC_ACT_SHOT,
@@ -9,9 +13,9 @@ use aya_ebpf::{
     programs::TcContext,
 };
 use qos_common::{
-    custom_port_key, is_gaming_port, pkt_time_ns, ClientPolicy, ClientState, GlobalClock,
-    GlobalConfig, GlobalState, DEFAULT_BURST_HORIZON_NS, GAME_ACTIVE_WINDOW_NS, PRIO_BULK_LOW,
-    PRIO_GAMING_VIP, SKB_MARK_MEDIA_LIVE,
+    custom_port_key, is_gaming_port, is_realtime_game_port, pkt_time_ns, ClientPolicy,
+    ClientState, GlobalClock, GlobalConfig, GlobalState, DEFAULT_BURST_HORIZON_NS,
+    GAME_ACTIVE_WINDOW_NS, PRIO_BULK_LOW, PRIO_GAMING_VIP, SKB_MARK_MEDIA_LIVE,
 };
 
 // Return TCX_NEXT (-1 == TC_ACT_UNSPEC) so co-resident TCX programs on br-lan
@@ -114,10 +118,42 @@ fn classify_p0(proto: u8, payload_hint: u16, sport: u16, dport: u16, client_prio
     false
 }
 
-/// Applies virtual-clock EDT token bucket with 75% ECN early-marking threshold.
+#[inline(always)]
+fn atomic_add_u64(ptr: *mut u64, val: u64) {
+    unsafe {
+        let _ = atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(ptr, val);
+    }
+}
+
+#[inline(always)]
+fn atomic_load_u64(ptr: *mut u64) -> u64 {
+    unsafe { core::ptr::read_volatile(ptr) }
+}
+
+#[inline(always)]
+fn atomic_store_u64(ptr: *mut u64, val: u64) {
+    unsafe {
+        core::ptr::write_volatile(ptr, val);
+    }
+}
+
+#[inline(always)]
+fn is_real_game_traffic(proto: u8, sport: u16, dport: u16, client_prio: u32) -> bool {
+    if client_prio == PRIO_GAMING_VIP {
+        return true;
+    }
+    if proto == IPPROTO_UDP || proto == IPPROTO_TCP {
+        return is_realtime_game_port(proto, sport)
+            || is_realtime_game_port(proto, dport)
+            || matches_custom_port(proto, sport, dport);
+    }
+    false
+}
+
+/// Applies lock-free multi-CPU virtual-clock EDT token bucket with 75% ECN early-marking threshold.
 #[inline(always)]
 fn edt_check_and_advance(
-    last_ns: &mut u64,
+    last_ns_ptr: *mut u64,
     now: u64,
     pkt_len: u64,
     rate_bps: u64,
@@ -127,22 +163,49 @@ fn edt_check_and_advance(
         return EdtVerdict::Pass;
     }
     let delta = pkt_time_ns(pkt_len, rate_bps);
-    let base = if *last_ns > now { *last_ns } else { now };
-    let next = base.saturating_add(delta);
     let max_ahead = if horizon_ns > 0 {
         horizon_ns
     } else {
         DEFAULT_BURST_HORIZON_NS
     };
-    if next > now.saturating_add(max_ahead) {
+    let limit = now.saturating_add(max_ahead);
+    let ecn_limit = now.saturating_add((max_ahead * 3) >> 2);
+    let mut prev = atomic_load_u64(last_ns_ptr);
+    let mut attempt = 0u32;
+    while attempt < 4 {
+        let base = if prev > now { prev } else { now };
+        let next = base.saturating_add(delta);
+        if next > limit {
+            return EdtVerdict::Drop;
+        }
+        let (actual, ok) = unsafe {
+            atomic_cxchg::<u64, { AtomicOrdering::Relaxed }, { AtomicOrdering::Relaxed }>(
+                last_ns_ptr,
+                prev,
+                next,
+            )
+        };
+        if ok {
+            return if next > ecn_limit {
+                EdtVerdict::MarkEcn
+            } else {
+                EdtVerdict::Pass
+            };
+        }
+        prev = actual;
+        attempt += 1;
+    }
+    let base = if prev > now { prev } else { now };
+    let next = base.saturating_add(delta);
+    if next > limit {
         return EdtVerdict::Drop;
     }
-    *last_ns = next;
-    let ecn_ahead = (max_ahead * 3) >> 2;
-    if next > now.saturating_add(ecn_ahead) {
-        return EdtVerdict::MarkEcn;
+    atomic_store_u64(last_ns_ptr, next);
+    if next > ecn_limit {
+        EdtVerdict::MarkEcn
+    } else {
+        EdtVerdict::Pass
     }
-    EdtVerdict::Pass
 }
 
 /// Marks IPv4 ECN CE (0x03) on ECT(0)/ECT(1) packets with incremental L3 checksum update.
@@ -237,18 +300,49 @@ fn handle_ipv6(ctx: &TcContext, cfg: GlobalConfig, is_download: bool) -> i32 {
     }
 
     let payload_len = read_be16(&hdr, ETH_HDR_LEN + 4);
-    let proto = hdr[ETH_HDR_LEN + 6];
+    let mut proto = hdr[ETH_HDR_LEN + 6];
     let b1 = hdr[ETH_HDR_LEN + 1];
     let pkt_len = (ctx.len() as u64).max((payload_len as u64) + 40);
     let ip_equiv_len = payload_len.saturating_add(40);
     let now = unsafe { bpf_ktime_get_ns() };
 
+    // Walk up to 4 IPv6 extension headers (Hop-by-Hop, Routing, Fragment, Destination Options).
+    let mut l4_off: u32 = (ETH_HDR_LEN + 40) as u32;
+    let mut is_non_initial_frag = false;
+    let mut ext_steps = 0u32;
+    while ext_steps < 4 {
+        if proto == 0 || proto == 43 || proto == 60 {
+            let mut ext = [0u8; 2];
+            if unsafe { bpf_skb_load_bytes(ctx.skb.skb as *const _, l4_off, ext.as_mut_ptr() as *mut _, 2) } < 0 {
+                break;
+            }
+            proto = ext[0];
+            l4_off = l4_off.saturating_add(((ext[1] as u32) + 1) * 8);
+            ext_steps += 1;
+        } else if proto == 44 {
+            let mut frag = [0u8; 4];
+            if unsafe { bpf_skb_load_bytes(ctx.skb.skb as *const _, l4_off, frag.as_mut_ptr() as *mut _, 4) } < 0 {
+                break;
+            }
+            let frag_off = read_be16(&frag, 2) & 0xfff8;
+            if frag_off != 0 {
+                is_non_initial_frag = true;
+                break;
+            }
+            proto = frag[0];
+            l4_off = l4_off.saturating_add(8);
+            ext_steps += 1;
+        } else {
+            break;
+        }
+    }
+
     let mut ports = [0u8; 4];
-    let (sport, dport) = if proto == IPPROTO_TCP || proto == IPPROTO_UDP {
+    let (sport, dport) = if !is_non_initial_frag && (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
         if unsafe {
             bpf_skb_load_bytes(
                 ctx.skb.skb as *const _,
-                (ETH_HDR_LEN + 40) as u32,
+                l4_off,
                 ports.as_mut_ptr() as *mut _,
                 4,
             )
@@ -264,10 +358,13 @@ fn handle_ipv6(ctx: &TcContext, cfg: GlobalConfig, is_download: bool) -> i32 {
 
     let is_p0 = cfg.game_prio_enabled != 0 && classify_p0(proto, ip_equiv_len, sport, dport, 0);
     let is_media = !is_p0 && ((unsafe { (*ctx.skb.skb).mark } & SKB_MARK_MEDIA_LIVE) != 0);
-    let is_pure_tcp_ack = proto == IPPROTO_TCP && payload_len <= 32;
+    let is_pure_tcp_ack = !is_non_initial_frag && proto == IPPROTO_TCP && payload_len <= 32;
+    let is_real_game = !is_non_initial_frag
+        && !is_pure_tcp_ack
+        && is_real_game_traffic(proto, sport, dport, 0);
 
     unsafe {
-        (*clk_ptr).last_now_ns = now;
+        atomic_store_u64(&mut (*clk_ptr).last_now_ns, now);
         (*gs_ptr).ipv6_pkts += 1;
         (*gs_ptr).ipv6_bytes += pkt_len;
         if is_download {
@@ -300,10 +397,10 @@ fn handle_ipv6(ctx: &TcContext, cfg: GlobalConfig, is_download: bool) -> i32 {
             (*gs_ptr).p0_bytes += pkt_len;
             if is_pure_tcp_ack {
                 (*gs_ptr).total_ack_pkts += 1;
-            } else {
+            } else if is_real_game {
                 (*gs_ptr).total_game_pkts += 1;
                 (*gs_ptr).total_game_bytes += pkt_len;
-                (*clk_ptr).last_game_ns = now;
+                atomic_store_u64(&mut (*clk_ptr).last_game_ns, now);
             }
             return TC_ACT_OK;
         } else if is_media {
@@ -323,7 +420,7 @@ fn handle_ipv6(ctx: &TcContext, cfg: GlobalConfig, is_download: bool) -> i32 {
         cfg.ul_rate_bps
     };
     if global_rate > 0 {
-        let last_game = unsafe { (*clk_ptr).last_game_ns };
+        let last_game = unsafe { atomic_load_u64(&mut (*clk_ptr).last_game_ns) };
         let game_active = cfg.game_prio_enabled != 0
             && last_game > 0
             && now.saturating_sub(last_game) < GAME_ACTIVE_WINDOW_NS;
@@ -347,7 +444,7 @@ fn handle_ipv6(ctx: &TcContext, cfg: GlobalConfig, is_download: bool) -> i32 {
         let verdict = unsafe {
             if is_download {
                 edt_check_and_advance(
-                    &mut (*clk_ptr).dl_last_ns,
+                    &mut (*clk_ptr).dl_last_ns as *mut u64,
                     now,
                     pkt_len,
                     global_rate,
@@ -355,7 +452,7 @@ fn handle_ipv6(ctx: &TcContext, cfg: GlobalConfig, is_download: bool) -> i32 {
                 )
             } else {
                 edt_check_and_advance(
-                    &mut (*clk_ptr).ul_last_ns,
+                    &mut (*clk_ptr).ul_last_ns as *mut u64,
                     now,
                     pkt_len,
                     global_rate,
@@ -429,6 +526,8 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
 
     let tos = hdr[ETH_HDR_LEN + 1];
     let ip_len = read_be16(&hdr, ETH_HDR_LEN + 2);
+    let frag_flags = read_be16(&hdr, ETH_HDR_LEN + 6);
+    let is_non_initial_frag = (frag_flags & 0x1fff) != 0;
     let proto = hdr[ETH_HDR_LEN + 9];
     let src_ip = read_be32(&hdr, ETH_HDR_LEN + 12);
     let dst_ip = read_be32(&hdr, ETH_HDR_LEN + 16);
@@ -454,8 +553,15 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
         return TC_ACT_OK;
     }
 
+    let client_ip = if is_download { dst_ip } else { src_ip };
+    // Never insert remote WAN / campus IPs into the 512-slot LAN CLIENT_STATE LRU map.
+    if cfg.lan_mask_be != 0 && (client_ip & cfg.lan_mask_be) != (cfg.lan_ip_be & cfg.lan_mask_be) {
+        unsafe { (*gs_ptr).total_bypassed_local += 1 };
+        return TC_ACT_OK;
+    }
+
     let mut ports = [0u8; 4];
-    let (sport, dport) = if proto == IPPROTO_TCP || proto == IPPROTO_UDP {
+    let (sport, dport) = if !is_non_initial_frag && (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
         let l4_off = (ETH_HDR_LEN + ihl) as u32;
         if unsafe {
             bpf_skb_load_bytes(
@@ -474,7 +580,6 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
         (0, 0)
     };
 
-    let client_ip = if is_download { dst_ip } else { src_ip };
     let pkt_len = (ctx.len() as u64).max(ip_len as u64);
     let now = unsafe { bpf_ktime_get_ns() };
 
@@ -482,7 +587,10 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
     let is_p0 = cfg.game_prio_enabled != 0
         && classify_p0(proto, ip_len, sport, dport, policy.priority);
     let is_media = !is_p0 && ((unsafe { (*ctx.skb.skb).mark } & SKB_MARK_MEDIA_LIVE) != 0);
-    let is_pure_tcp_ack = proto == IPPROTO_TCP && ip_len <= 72;
+    let is_pure_tcp_ack = !is_non_initial_frag && proto == IPPROTO_TCP && ip_len <= 72;
+    let is_real_game = !is_non_initial_frag
+        && !is_pure_tcp_ack
+        && is_real_game_traffic(proto, sport, dport, policy.priority);
 
     let cs_ptr = match CLIENT_STATE.get_ptr_mut(&client_ip) {
         Some(p) => p,
@@ -500,27 +608,27 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
     };
 
     unsafe {
-        (*clk_ptr).last_now_ns = now;
-        (*cs_ptr).last_seen_ns = now;
+        atomic_store_u64(&mut (*clk_ptr).last_now_ns, now);
+        atomic_store_u64(&mut (*cs_ptr).last_seen_ns, now);
         if is_download {
-            (*cs_ptr).rx_bytes += pkt_len;
-            (*cs_ptr).rx_pkts += 1;
+            atomic_add_u64(&mut (*cs_ptr).rx_bytes, pkt_len);
+            atomic_add_u64(&mut (*cs_ptr).rx_pkts, 1);
             (*gs_ptr).total_rx_bytes += pkt_len;
             (*gs_ptr).total_rx_pkts += 1;
         } else {
-            (*cs_ptr).tx_bytes += pkt_len;
-            (*cs_ptr).tx_pkts += 1;
+            atomic_add_u64(&mut (*cs_ptr).tx_bytes, pkt_len);
+            atomic_add_u64(&mut (*cs_ptr).tx_pkts, 1);
             (*gs_ptr).total_tx_bytes += pkt_len;
             (*gs_ptr).total_tx_pkts += 1;
         }
 
         // Protocol counters
         if proto == IPPROTO_TCP {
-            (*cs_ptr).tcp_pkts += 1;
+            atomic_add_u64(&mut (*cs_ptr).tcp_pkts, 1);
             (*gs_ptr).tcp_pkts += 1;
             (*gs_ptr).tcp_bytes += pkt_len;
         } else if proto == IPPROTO_UDP {
-            (*cs_ptr).udp_pkts += 1;
+            atomic_add_u64(&mut (*cs_ptr).udp_pkts, 1);
             (*gs_ptr).udp_pkts += 1;
             (*gs_ptr).udp_bytes += pkt_len;
         } else if proto == IPPROTO_ICMP {
@@ -544,12 +652,12 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
             (*gs_ptr).p0_bytes += pkt_len;
             if is_pure_tcp_ack {
                 (*gs_ptr).total_ack_pkts += 1;
-            } else {
-                (*cs_ptr).game_pkts += 1;
-                (*cs_ptr).game_bytes += pkt_len;
+            } else if is_real_game {
+                atomic_add_u64(&mut (*cs_ptr).game_pkts, 1);
+                atomic_add_u64(&mut (*cs_ptr).game_bytes, pkt_len);
                 (*gs_ptr).total_game_pkts += 1;
                 (*gs_ptr).total_game_bytes += pkt_len;
-                (*clk_ptr).last_game_ns = now;
+                atomic_store_u64(&mut (*clk_ptr).last_game_ns, now);
             }
         } else if is_media {
             (*gs_ptr).media_pkts += 1;
@@ -576,7 +684,7 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
         let verdict = unsafe {
             if is_download {
                 edt_check_and_advance(
-                    &mut (*cs_ptr).dl_last_ns,
+                    &mut (*cs_ptr).dl_last_ns as *mut u64,
                     now,
                     pkt_len,
                     client_rate,
@@ -584,7 +692,7 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
                 )
             } else {
                 edt_check_and_advance(
-                    &mut (*cs_ptr).ul_last_ns,
+                    &mut (*cs_ptr).ul_last_ns as *mut u64,
                     now,
                     pkt_len,
                     client_rate,
@@ -596,11 +704,11 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
             EdtVerdict::Drop => {
                 unsafe {
                     if is_download {
-                        (*cs_ptr).dl_dropped += 1;
+                        atomic_add_u64(&mut (*cs_ptr).dl_dropped, 1);
                         (*gs_ptr).total_dl_dropped += 1;
                         (*gs_ptr).per_ip_dl_dropped += 1;
                     } else {
-                        (*cs_ptr).ul_dropped += 1;
+                        atomic_add_u64(&mut (*cs_ptr).ul_dropped, 1);
                         (*gs_ptr).total_ul_dropped += 1;
                         (*gs_ptr).per_ip_ul_dropped += 1;
                     }
@@ -630,7 +738,7 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
         cfg.ul_rate_bps
     };
     if global_rate > 0 {
-        let last_game = unsafe { (*clk_ptr).last_game_ns };
+        let last_game = unsafe { atomic_load_u64(&mut (*clk_ptr).last_game_ns) };
         let game_active = cfg.game_prio_enabled != 0
             && last_game > 0
             && now.saturating_sub(last_game) < GAME_ACTIVE_WINDOW_NS;
@@ -665,7 +773,7 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
         let verdict = unsafe {
             if is_download {
                 edt_check_and_advance(
-                    &mut (*clk_ptr).dl_last_ns,
+                    &mut (*clk_ptr).dl_last_ns as *mut u64,
                     now,
                     pkt_len,
                     global_rate,
@@ -673,7 +781,7 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
                 )
             } else {
                 edt_check_and_advance(
-                    &mut (*clk_ptr).ul_last_ns,
+                    &mut (*clk_ptr).ul_last_ns as *mut u64,
                     now,
                     pkt_len,
                     global_rate,
@@ -685,11 +793,11 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
             EdtVerdict::Drop => {
                 unsafe {
                     if is_download {
-                        (*cs_ptr).dl_dropped += 1;
+                        atomic_add_u64(&mut (*cs_ptr).dl_dropped, 1);
                         (*gs_ptr).total_dl_dropped += 1;
                         (*gs_ptr).global_dl_dropped += 1;
                     } else {
-                        (*cs_ptr).ul_dropped += 1;
+                        atomic_add_u64(&mut (*cs_ptr).ul_dropped, 1);
                         (*gs_ptr).total_ul_dropped += 1;
                         (*gs_ptr).global_ul_dropped += 1;
                     }

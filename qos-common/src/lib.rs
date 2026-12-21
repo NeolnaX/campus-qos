@@ -11,6 +11,7 @@ pub const SKB_MARK_MEDIA_LIVE: u32 = 0x0100_0000;
 pub const DEFAULT_BURST_HORIZON_NS: u64 = 30_000_000; // 30 ms max EDT horizon
 pub const DEFAULT_GAME_RESERVE_PCT: u32 = 15; // 15% bulk headroom when gaming active
 pub const GAME_ACTIVE_WINDOW_NS: u64 = 3_000_000_000; // 3 s hold window after last game pkt
+pub const QOS_EBPF_ABI_VERSION: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -160,13 +161,12 @@ pub fn pkt_time_ns(pkt_len: u64, rate_bps: u64) -> u64 {
     (clamped * 1_000_000_000u64) / rate_bps
 }
 
-/// Checks if a UDP or TCP port belongs to common competitive gaming / voice traffic.
+/// Checks if a UDP or TCP port belongs to real-time competitive gaming traffic
+/// (excludes generic DNS/STUN/background services so idle routers do not stick `game_active=true`).
 #[inline(always)]
-pub fn is_gaming_port(proto: u8, port: u16) -> bool {
+pub fn is_realtime_game_port(proto: u8, port: u16) -> bool {
     if proto == 17 {
-        port == 53
-            || (port >= 3478 && port <= 3479)
-            || (port >= 5000 && port <= 5500)
+        (port >= 5000 && port <= 5500)
             || (port >= 7000 && port <= 9000)
             || (port >= 10000 && port <= 10100)
             || (port >= 17000 && port <= 18000)
@@ -184,6 +184,15 @@ pub fn is_gaming_port(proto: u8, port: u16) -> bool {
     }
 }
 
+/// Checks if a UDP or TCP port belongs to common competitive gaming / voice / DNS fast-lane traffic.
+#[inline(always)]
+pub fn is_gaming_port(proto: u8, port: u16) -> bool {
+    if proto == 17 && (port == 53 || (port >= 3478 && port <= 3479)) {
+        return true;
+    }
+    is_realtime_game_port(proto, port)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +208,9 @@ mod tests {
         assert!(is_gaming_port(17, 27032));
         assert!(is_gaming_port(17, 7500));
         assert!(is_gaming_port(17, 53));
+        assert!(is_realtime_game_port(17, 27032));
+        assert!(!is_realtime_game_port(17, 53));
+        assert!(!is_realtime_game_port(17, 3478));
         assert!(is_gaming_port(6, 5223));
         assert!(is_gaming_port(6, 10012));
         assert!(!is_gaming_port(6, 443));

@@ -61,9 +61,20 @@ jobs:
 
       - name: Compile qos-ebpf bytecode
         run: |
+          if [ -f openwrt/campus-qos/files/qos-ebpf ]; then
+            COMMITTED_SHA="$(sha256sum openwrt/campus-qos/files/qos-ebpf | awk '{print $1}')"
+          else
+            COMMITTED_SHA=""
+          fi
           cargo run -p xtask -- build-ebpf --release
           file qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf
           ls -lh qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf
+          BUILT_SHA="$(sha256sum qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf | awk '{print $1}')"
+          echo "Built qos-ebpf SHA256:     ${BUILT_SHA}"
+          echo "Committed qos-ebpf SHA256: ${COMMITTED_SHA}"
+          if [ -n "$COMMITTED_SHA" ] && [ "$BUILT_SHA" != "$COMMITTED_SHA" ]; then
+            echo "::warning::Committed openwrt/campus-qos/files/qos-ebpf differs from freshly built bytecode; update it before OpenWrt packaging."
+          fi
 
       - name: Upload qos-ebpf artifact
         uses: actions/upload-artifact@v4
