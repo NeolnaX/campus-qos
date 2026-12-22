@@ -3,6 +3,7 @@ mod ebpf_loader;
 mod mwan_sync;
 mod policy;
 mod stats_export;
+mod sys_tuner;
 
 use std::env;
 use std::path::PathBuf;
@@ -16,6 +17,7 @@ use crate::ebpf_loader::QosEbpfEngine;
 use crate::mwan_sync::poll_mwan_sync;
 use crate::policy::{load_policy_file, LoadedPolicy};
 use crate::stats_export::{write_atomic, RateTracker};
+use crate::sys_tuner::AdaptiveTuner;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static RELOAD: AtomicBool = AtomicBool::new(false);
@@ -34,6 +36,7 @@ struct CliArgs {
     policy_path: PathBuf,
     stats_file: Option<PathBuf>,
     stats_interval_ms: u64,
+    enable_tuner: bool,
 }
 
 fn parse_args() -> CliArgs {
@@ -43,6 +46,7 @@ fn parse_args() -> CliArgs {
         policy_path: PathBuf::from("/tmp/campus-qos/policy.conf"),
         stats_file: Some(PathBuf::from("/tmp/campus-qos/qos_stats.json")),
         stats_interval_ms: 1000,
+        enable_tuner: true,
     };
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
@@ -71,6 +75,10 @@ fn parse_args() -> CliArgs {
             "--stats-interval-ms" if i + 1 < args.len() => {
                 cfg.stats_interval_ms = args[i + 1].parse::<u64>().unwrap_or(1000).clamp(250, 10000);
                 i += 2;
+            }
+            "--no-tuner" => {
+                cfg.enable_tuner = false;
+                i += 1;
             }
             "-h" | "--help" => {
                 eprintln!(
@@ -154,6 +162,11 @@ fn main() {
     };
 
     let mut tracker = RateTracker::new();
+    let mut tuner = if cli.enable_tuner {
+        Some(AdaptiveTuner::init())
+    } else {
+        None
+    };
     let interval = Duration::from_millis(cli.stats_interval_ms);
     let mut last_export = Instant::now() - interval;
 
@@ -253,7 +266,8 @@ fn main() {
             let cs = engine.read_client_states();
             let lat = prober.snapshot();
             let ar_before = autorate.status();
-            let (json, dl_bps, ul_bps) = tracker.render_json(
+            let tuner_snap = tuner.as_ref().map(|t| t.snapshot());
+            let (json, dl_bps, ul_bps, total_pps, game_active) = tracker.render_json(
                 engine.iface(),
                 started.elapsed().as_secs(),
                 started.elapsed().as_secs_f64(),
@@ -264,7 +278,11 @@ fn main() {
                 &lat,
                 &ar_before,
                 &mwan_snap,
+                tuner_snap.as_ref(),
             );
+            if let Some(ref mut t) = tuner {
+                t.tick(total_pps, game_active);
+            }
             if let Some(ref stats_path) = cli.stats_file {
                 let _ = write_atomic(stats_path, &json);
             }

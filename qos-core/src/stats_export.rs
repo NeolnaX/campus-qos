@@ -12,6 +12,7 @@ use qos_common::{
 
 use crate::autorate::{AutoRateStatus, LatencySnapshot};
 use crate::mwan_sync::MwanSyncSnapshot;
+use crate::sys_tuner::TunerSnapshot;
 
 const HISTORY_CAP: usize = 60;
 
@@ -57,7 +58,8 @@ impl RateTracker {
         lat: &LatencySnapshot,
         ar: &AutoRateStatus,
         mwan: &MwanSyncSnapshot,
-    ) -> (String, u64, u64) {
+        tuner: Option<&TunerSnapshot>,
+    ) -> (String, u64, u64, u64, bool) {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -247,7 +249,7 @@ impl RateTracker {
         }
         let _ = write!(
             out,
-            "],\"latency\":{{\"cur_ms\":{:.2},\"base_ms\":{:.2},\"delta_ms\":{:.2},\"jitter_ms\":{:.2},\"loss_pct\":{:.1},\"grade\":\"{}\",\"reflector\":\"{}\",\"samples\":{}}},\"autorate\":{{\"enabled\":{},\"state\":\"{}\",\"cur_dl_bps\":{},\"cur_ul_bps\":{},\"dl_min_bps\":{},\"dl_max_bps\":{},\"ul_min_bps\":{},\"ul_max_bps\":{},\"rtt_thresh_ms\":{:.1},\"adjustments\":{}}},\"mwan\":{{\"sync_enabled\":{},\"flow_cap_enabled\":{},\"detected\":{},\"mode\":\"{}\",\"healthy_wans\":{},\"configured_wans\":{},\"scale_factor\":{},\"base_dl_bps\":{},\"base_ul_bps\":{},\"flow_dl_bps\":{},\"flow_ul_bps\":{}}},\"clients\":[",
+            "],\"latency\":{{\"cur_ms\":{:.2},\"base_ms\":{:.2},\"delta_ms\":{:.2},\"jitter_ms\":{:.2},\"loss_pct\":{:.1},\"grade\":\"{}\",\"reflector\":\"{}\",\"samples\":{}}},\"autorate\":{{\"enabled\":{},\"state\":\"{}\",\"cur_dl_bps\":{},\"cur_ul_bps\":{},\"dl_min_bps\":{},\"dl_max_bps\":{},\"ul_min_bps\":{},\"ul_max_bps\":{},\"rtt_thresh_ms\":{:.1},\"adjustments\":{}}},\"mwan\":{{\"sync_enabled\":{},\"flow_cap_enabled\":{},\"detected\":{},\"mode\":\"{}\",\"healthy_wans\":{},\"configured_wans\":{},\"scale_factor\":{},\"base_dl_bps\":{},\"base_ul_bps\":{},\"flow_dl_bps\":{},\"flow_ul_bps\":{}}},",
             lat.cur_ms,
             lat.base_ms,
             lat.delta_ms,
@@ -278,6 +280,24 @@ impl RateTracker {
             mwan.flow_dl_bps,
             mwan.flow_ul_bps,
         );
+        if let Some(tsnap) = tuner {
+            let _ = write!(
+                out,
+                "\"tuner\":{{\"cpus\":{},\"ram_mb\":{},\"eth_nics\":{},\"wifi_nics\":{},\"profile\":\"{}\",\"netdev_budget\":{},\"netdev_budget_usecs\":{},\"rps_active\":{},\"max_cpu_pct\":{:.1},\"max_softirq_pct\":{:.1},\"irq_migrations\":{}}},",
+                tsnap.cpus,
+                tsnap.ram_mb,
+                tsnap.eth_nics,
+                tsnap.wifi_nics,
+                tsnap.profile,
+                tsnap.netdev_budget,
+                tsnap.netdev_budget_usecs,
+                if tsnap.rps_active { "true" } else { "false" },
+                tsnap.max_cpu_pct,
+                tsnap.max_softirq_pct,
+                tsnap.irq_migrations,
+            );
+        }
+        out.push_str("\"clients\":[");
 
         for (i, r) in rows.iter().take(64).enumerate() {
             if i > 0 {
@@ -313,7 +333,7 @@ impl RateTracker {
             );
         }
         out.push_str("]}\n");
-        (out, dl_bps, ul_bps)
+        (out, dl_bps, ul_bps, rx_pps.saturating_add(tx_pps), game_active)
     }
 }
 
