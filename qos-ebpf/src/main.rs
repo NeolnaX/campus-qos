@@ -248,50 +248,27 @@ fn record_real_game_pkt(now: u64) {
     }
 }
 
-/// Computes FNV-1a 32-bit hash over the first 13 bytes of `SCRATCH.flow_buf`.
-#[inline(never)]
-fn hash_flow_scratch_buf() -> u32 {
-    let Some(sc_ptr) = SCRATCH.get_ptr(0) else {
-        return 1;
-    };
-    let mut h: u32 = 0x811c_9dc5;
-    let mut i = 0usize;
-    while i < 13 {
-        let b = unsafe { core::ptr::read_volatile(&(*sc_ptr).flow_buf[i]) };
-        h ^= b as u32;
-        h = h.wrapping_mul(0x0100_0193);
-        i += 1;
-    }
-    if h == 0 {
-        1
-    } else {
-        h
-    }
+#[inline(always)]
+fn fmix32(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 16;
+    h
 }
 
-/// Stages an IPv4 5-tuple into per-CPU `SCRATCH.flow_buf` (avoiding stack growth) and hashes it.
-#[inline(never)]
+/// Pure-register Murmur3 fmix32 IPv4 5-tuple hash (zero SCRATCH lookups, zero memory ops).
+#[inline(always)]
 fn hash_ipv4_flow(proto: u8, src_ip: u32, dst_ip: u32, sport: u16, dport: u16) -> u32 {
-    let Some(sc_ptr) = SCRATCH.get_ptr_mut(0) else {
-        return 1;
-    };
-    unsafe {
-        let buf = &mut (*sc_ptr).flow_buf;
-        buf[0] = proto;
-        buf[1] = (src_ip >> 24) as u8;
-        buf[2] = (src_ip >> 16) as u8;
-        buf[3] = (src_ip >> 8) as u8;
-        buf[4] = src_ip as u8;
-        buf[5] = (dst_ip >> 24) as u8;
-        buf[6] = (dst_ip >> 16) as u8;
-        buf[7] = (dst_ip >> 8) as u8;
-        buf[8] = dst_ip as u8;
-        buf[9] = (sport >> 8) as u8;
-        buf[10] = sport as u8;
-        buf[11] = (dport >> 8) as u8;
-        buf[12] = dport as u8;
+    let ports = ((sport as u32) << 16) | (dport as u32);
+    let h = fmix32(src_ip ^ 0x9e37_79b9) ^ dst_ip;
+    let out = fmix32(fmix32(h ^ (proto as u32)) ^ ports);
+    if out == 0 {
+        1
+    } else {
+        out
     }
-    hash_flow_scratch_buf()
 }
 
 /// Computes effective per-flow EDT rate from optional `FLOW_CAP` (used under multi-WAN so a
@@ -729,36 +706,70 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
     };
 
     let skb_len = ctx.len() as u64;
-    let mut hdr = [0u8; 38];
-    let loaded_l4 = if skb_len >= 38 {
-        if unsafe {
-            bpf_skb_load_bytes(
-                ctx.skb.skb as *const _,
-                0,
-                hdr.as_mut_ptr() as *mut _,
-                38,
-            )
-        } < 0
-        {
-            return TC_ACT_OK;
-        }
-        true
-    } else {
-        if unsafe {
-            bpf_skb_load_bytes(
-                ctx.skb.skb as *const _,
-                0,
-                hdr.as_mut_ptr() as *mut _,
-                34,
-            )
-        } < 0
-        {
-            return TC_ACT_OK;
-        }
-        false
-    };
+    let data = ctx.data();
+    let data_end = ctx.data_end();
 
-    let ver_ihl = hdr[ETH_HDR_LEN];
+    let (ver_ihl, tos, ip_len, frag_flags, proto, src_ip, dst_ip, fast_sport, fast_dport, have_fast_ports) =
+        if data + 38 <= data_end {
+            // Zero-copy direct packet access (99.9% of linear skbs): zero helper calls, zero memcpy
+            let p = data as *const u8;
+            unsafe {
+                (
+                    *p.add(ETH_HDR_LEN),
+                    *p.add(ETH_HDR_LEN + 1),
+                    u16::from_be_bytes([*p.add(ETH_HDR_LEN + 2), *p.add(ETH_HDR_LEN + 3)]),
+                    u16::from_be_bytes([*p.add(ETH_HDR_LEN + 6), *p.add(ETH_HDR_LEN + 7)]),
+                    *p.add(ETH_HDR_LEN + 9),
+                    u32::from_be_bytes([
+                        *p.add(ETH_HDR_LEN + 12),
+                        *p.add(ETH_HDR_LEN + 13),
+                        *p.add(ETH_HDR_LEN + 14),
+                        *p.add(ETH_HDR_LEN + 15),
+                    ]),
+                    u32::from_be_bytes([
+                        *p.add(ETH_HDR_LEN + 16),
+                        *p.add(ETH_HDR_LEN + 17),
+                        *p.add(ETH_HDR_LEN + 18),
+                        *p.add(ETH_HDR_LEN + 19),
+                    ]),
+                    u16::from_be_bytes([*p.add(34), *p.add(35)]),
+                    u16::from_be_bytes([*p.add(36), *p.add(37)]),
+                    true,
+                )
+            }
+        } else {
+            let mut hdr = [0u8; 38];
+            let loaded_l4 = if skb_len >= 38 {
+                if unsafe {
+                    bpf_skb_load_bytes(ctx.skb.skb as *const _, 0, hdr.as_mut_ptr() as *mut _, 38)
+                } < 0
+                {
+                    return TC_ACT_OK;
+                }
+                true
+            } else {
+                if unsafe {
+                    bpf_skb_load_bytes(ctx.skb.skb as *const _, 0, hdr.as_mut_ptr() as *mut _, 34)
+                } < 0
+                {
+                    return TC_ACT_OK;
+                }
+                false
+            };
+            (
+                hdr[ETH_HDR_LEN],
+                hdr[ETH_HDR_LEN + 1],
+                read_be16(&hdr, ETH_HDR_LEN + 2),
+                read_be16(&hdr, ETH_HDR_LEN + 6),
+                hdr[ETH_HDR_LEN + 9],
+                read_be32(&hdr, ETH_HDR_LEN + 12),
+                read_be32(&hdr, ETH_HDR_LEN + 16),
+                if loaded_l4 { read_be16(&hdr, 34) } else { 0 },
+                if loaded_l4 { read_be16(&hdr, 36) } else { 0 },
+                loaded_l4,
+            )
+        };
+
     if (ver_ihl >> 4) != 4 {
         return TC_ACT_OK;
     }
@@ -767,13 +778,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         return TC_ACT_OK;
     }
 
-    let tos = hdr[ETH_HDR_LEN + 1];
-    let ip_len = read_be16(&hdr, ETH_HDR_LEN + 2);
-    let frag_flags = read_be16(&hdr, ETH_HDR_LEN + 6);
     let is_non_initial_frag = (frag_flags & 0x1fff) != 0;
-    let proto = hdr[ETH_HDR_LEN + 9];
-    let src_ip = read_be32(&hdr, ETH_HDR_LEN + 12);
-    let dst_ip = read_be32(&hdr, ETH_HDR_LEN + 16);
 
     let gs_ptr = match GLOBAL_STATS.get_ptr_mut(0) {
         Some(p) => p,
@@ -806,8 +811,8 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
     }
 
     let (sport, dport) = if !is_non_initial_frag && (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
-        if loaded_l4 && ihl == 20 {
-            (read_be16(&hdr, 34), read_be16(&hdr, 36))
+        if have_fast_ports && ihl == 20 {
+            (fast_sport, fast_dport)
         } else {
             let mut ports = [0u8; 4];
             let l4_off = (ETH_HDR_LEN + ihl) as u32;
@@ -830,7 +835,6 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
     };
 
     let pkt_len = skb_len.max(ip_len as u64);
-    let now = unsafe { bpf_ktime_get_ns() };
 
     let opt_flags = match OPT_FLAGS.get_ptr(0) {
         Some(p) => unsafe { *p },
@@ -853,6 +857,13 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
     } else {
         (0, 0)
     };
+    let mut global_rate = unsafe {
+        if is_download {
+            (*cfg_ptr).dl_rate_bps
+        } else {
+            (*cfg_ptr).ul_rate_bps
+        }
+    };
     let game_prio_enabled = unsafe { (*cfg_ptr).game_prio_enabled };
     let custom_hit = matches_custom_port(opt_flags, proto, sport, dport);
     let is_p0 = game_prio_enabled != 0
@@ -863,9 +874,19 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         && !is_pure_tcp_ack
         && is_real_game_traffic(proto, sport, dport, client_prio, custom_hit);
 
+    let need_clock = global_rate > 0 || client_rate > 0 || (is_p0 && is_real_game);
+    let mut now: u64 = if need_clock {
+        unsafe { bpf_ktime_get_ns() }
+    } else {
+        0
+    };
+
     let cs_ptr = match CLIENT_STATE.get_ptr_mut(&client_ip) {
         Some(p) => p,
         None => {
+            if now == 0 {
+                now = unsafe { bpf_ktime_get_ns() };
+            }
             insert_client_state(client_ip, now);
             match CLIENT_STATE.get_ptr_mut(&client_ip) {
                 Some(p) => p,
@@ -874,9 +895,11 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         }
     };
 
-    maybe_update_last_now(clk_ptr, now);
+    if now != 0 {
+        maybe_update_last_now(clk_ptr, now);
+    }
     unsafe {
-        if now.saturating_sub((*cs_ptr).last_seen_ns) >= LAST_SEEN_THROTTLE_NS {
+        if now != 0 && now.saturating_sub((*cs_ptr).last_seen_ns) >= LAST_SEEN_THROTTLE_NS {
             (*cs_ptr).last_seen_ns = now;
         }
         if is_download {
@@ -993,13 +1016,6 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
 
     // 3. Global anti-Bufferbloat ceiling with automatic gaming headroom reservation,
     //    P1-Media live-streaming burst protection (2x horizon), and ECN early marking.
-    let mut global_rate = unsafe {
-        if is_download {
-            (*cfg_ptr).dl_rate_bps
-        } else {
-            (*cfg_ptr).ul_rate_bps
-        }
-    };
     if global_rate > 0 {
         let last_game = unsafe { atomic_load_u64(&mut (*clk_ptr).last_game_ns) };
         let game_active = game_prio_enabled != 0
@@ -1111,20 +1127,26 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
         return TC_ACT_OK;
     }
 
-    let mut eth_type = [0u8; 2];
-    if unsafe {
-        bpf_skb_load_bytes(
-            ctx.skb.skb as *const _,
-            12,
-            eth_type.as_mut_ptr() as *mut _,
-            2,
-        )
-    } < 0
-    {
-        return TC_ACT_OK;
-    }
-
-    let eth_proto = read_be16(&eth_type, 0);
+    let data = ctx.data();
+    let data_end = ctx.data_end();
+    let eth_proto = if data + 14 <= data_end {
+        let p = data as *const u8;
+        unsafe { u16::from_be_bytes([*p.add(12), *p.add(13)]) }
+    } else {
+        let mut eth_type = [0u8; 2];
+        if unsafe {
+            bpf_skb_load_bytes(
+                ctx.skb.skb as *const _,
+                12,
+                eth_type.as_mut_ptr() as *mut _,
+                2,
+            )
+        } < 0
+        {
+            return TC_ACT_OK;
+        }
+        read_be16(&eth_type, 0)
+    };
     if eth_proto == ETH_P_IPV6 {
         return handle_ipv6(ctx, is_download);
     }
