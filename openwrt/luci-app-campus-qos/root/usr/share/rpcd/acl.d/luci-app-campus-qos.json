@@ -10,7 +10,7 @@
     "write": {
       "uci": [ "campusqos" ],
       "ubus": {
-        "luci.campusqos": [ "set_client", "reload" ]
+        "luci.campusqos": [ "set_client", "apply_caps", "speedtest", "reload" ]
       }
     }
   }

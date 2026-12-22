@@ -12,6 +12,18 @@ var callSetClient = rpc.declare({
 	params: [ 'ip', 'dl_kbps', 'ul_kbps', 'priority' ],
 	expect: {}
 });
+var callSpeedtest = rpc.declare({
+	object: 'luci.campusqos',
+	method: 'speedtest',
+	params: [ 'url' ],
+	expect: {}
+});
+var callApplyCaps = rpc.declare({
+	object: 'luci.campusqos',
+	method: 'apply_caps',
+	params: [ 'dl_mbps', 'ul_mbps' ],
+	expect: {}
+});
 
 function fmtRate(bps) {
 	bps = Number(bps) || 0;
@@ -150,6 +162,90 @@ return view.extend({
 			'.cq-ctrls select,.cq-ctrls input,.cq-ctrls button{height:30px;font-size:12px;border-radius:6px;}'
 		].join('\n');
 		document.head.appendChild(s);
+	},
+
+	_openSpeedtestModal: function(onDone) {
+		var urlInp = E('input', {
+			'type': 'text',
+			'class': 'cbi-input-text',
+			'style': 'width:100%;box-sizing:border-box;',
+			'placeholder': '留空自动使用内置测速源（Cloudflare / 阿里 / 腾讯镜像）'
+		});
+		var statusBox = E('div', { 'style': 'padding:10px 12px;border-radius:8px;border:1px solid rgba(128,128,128,.25);background:rgba(128,128,128,.05);font-size:12.5px;line-height:1.6;' },
+			'点击「开始 6 秒测速」，自动测量当前实际带宽并计算 92% 防 Bufferbloat 推荐整形上限。');
+		var dlInp = E('input', { 'type': 'number', 'step': '0.5', 'min': '0', 'max': '10000', 'class': 'cbi-input-text', 'placeholder': '下行 Mbps' });
+		var ulInp = E('input', { 'type': 'number', 'step': '0.5', 'min': '0', 'max': '10000', 'class': 'cbi-input-text', 'placeholder': '上行 Mbps' });
+		var applyBtn = E('button', {
+			'type': 'button',
+			'class': 'cbi-button cbi-button-apply',
+			'disabled': 'disabled',
+			'click': function() {
+				var d = Math.max(0, parseFloat(dlInp.value) || 0);
+				var u = Math.max(0, parseFloat(ulInp.value) || 0);
+				applyBtn.disabled = true;
+				callApplyCaps(d, u).then(function(r) {
+					ui.hideModal();
+					ui.addNotification(null, E('p', r && r.ok
+						? ('已写入并 5ms 热生效全局整形上限：下行 ' + r.dl_mbps + ' Mbps / 上行 ' + r.ul_mbps + ' Mbps')
+						: ('写入失败：' + ((r && r.error) || '未知错误'))), r && r.ok ? 'info' : 'error');
+					if (onDone) onDone();
+				});
+			}
+		}, '写入并 5ms 热生效');
+
+		var runBtn = E('button', {
+			'type': 'button',
+			'class': 'cbi-button cbi-button-positive',
+			'click': function() {
+				runBtn.disabled = true;
+				runBtn.textContent = '正在测速 (~6s)...';
+				statusBox.textContent = '正在下载采样测速，请稍候 3–6 秒...';
+				callSpeedtest(urlInp.value || '').then(function(res) {
+					runBtn.disabled = false;
+					runBtn.textContent = '重新测速';
+					if (res && res.ok) {
+						var note = res.existing_dl_cap > 0
+							? ('（注意：当前已开启 ' + res.existing_dl_cap + ' Mbps 下行限速，如需测裸带宽请先临时将下行上限设为 0）')
+							: '';
+						statusBox.innerHTML = '';
+						statusBox.appendChild(E('div', {}, [
+							E('strong', { 'style': 'color:#10b981;' }, '测速完成 · ' + res.source),
+							'：实测下行 ', E('strong', {}, Number(res.dl_mbps).toFixed(1) + ' Mbps'),
+							'（建连 ' + Number(res.connect_ms).toFixed(1) + ' ms）→ 推荐 92% 整形值：',
+							E('strong', { 'style': 'color:#3b82f6;' }, res.rec_dl_mbps + ' Mbps')
+						]));
+						if (note) statusBox.appendChild(E('div', { 'style': 'opacity:.75;margin-top:4px;font-size:12px;' }, note));
+						dlInp.value = String(res.rec_dl_mbps);
+						ulInp.value = String(res.rec_ul_mbps);
+						applyBtn.disabled = false;
+					} else {
+						statusBox.textContent = '测速失败：' + ((res && res.error) || '请检查外网连接');
+					}
+				}).catch(function(err) {
+					runBtn.disabled = false;
+					runBtn.textContent = '重新测速';
+					statusBox.textContent = '测速 RPC 失败：' + String(err);
+				});
+			}
+		}, '开始 6 秒测速');
+
+		ui.showModal('⚡ 一键测速校准 CampusQoS 整形带宽', [
+			E('div', { 'style': 'display:grid;gap:10px;margin:8px 0 14px;' }, [
+				E('label', {}, [E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '测速下载源（可选，支持校内高速镜像 URL）'), urlInp]),
+				statusBox,
+				E('div', { 'style': 'display:grid;grid-template-columns:1fr 1fr;gap:10px;' }, [
+					E('label', {}, [E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '推荐下行上限 (Mbps)'), dlInp]),
+					E('label', {}, [E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '推荐上行上限 (Mbps，可按实测微调)'), ulInp])
+				])
+			]),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': ui.hideModal }, '关闭'),
+				' ',
+				runBtn,
+				' ',
+				applyBtn
+			])
+		]);
 	},
 
 	_openCustomCapModal: function(c, onDone) {
@@ -393,7 +489,8 @@ return view.extend({
 						]),
 						E('td', { 'style': 'text-align:right;' }, E('div', { 'class': 'cq-btns', 'style': 'justify-content:flex-end;' }, [
 							E('button', { 'class': 'cbi-button cbi-button-apply cq-bxs', 'click': function() { applyQuick(c.ip, 0, 0, 'gaming', '电竞 VIP 零延迟'); } }, '电竞VIP'),
-							E('button', { 'class': 'cbi-button cbi-button-action cq-bxs', 'click': function() { applyQuick(c.ip, 10000, 2000, 'bulk', '限速 10MB/s'); } }, '限10M'),
+							E('button', { 'class': 'cbi-button cbi-button-action cq-bxs', 'title': '限制为 20 Mbps (2500 KB/s) 下行 + 5 Mbps 上行', 'click': function() { applyQuick(c.ip, 2500, 625, 'bulk', '限速 20 Mbps'); } }, '限20M'),
+							E('button', { 'class': 'cbi-button cbi-button-action cq-bxs', 'title': '限制为 50 Mbps (6250 KB/s) 下行 + 10 Mbps 上行', 'click': function() { applyQuick(c.ip, 6250, 1250, 'bulk', '限速 50 Mbps'); } }, '限50M'),
 							E('button', { 'class': 'cbi-button cbi-button-neutral cq-bxs', 'click': function() { self._openCustomCapModal(c, doRefresh); } }, '自定义'),
 							E('button', { 'class': 'cbi-button cbi-button-reset cq-bxs', 'click': function() { applyQuick(c.ip, 0, 0, 'normal', '恢复默认'); } }, '恢复')
 						]))
@@ -418,7 +515,7 @@ return view.extend({
 
 			// Top status strip
 			statusPill.className = 'cq-pill ' + (d.running ? 'ok' : 'warn');
-			statusPill.lastChild.textContent = d.running ? ('eBPF TCX 双向在线 · ' + (d.iface || 'br-lan')) : '引擎未运行';
+			statusPill.lastChild.textContent = d.running ? ('eBPF clsact/TCX 双向在线 · ' + (d.iface || 'br-lan')) : '引擎未运行';
 
 			var gr = lat.grade || 'N/A';
 			gradePill.className = 'cq-pill ' + (gr === 'A+' || gr === 'A' ? 'ok' : (gr === 'B' ? 'warn' : (gr === 'N/A' ? 'info' : 'bulk')));
@@ -559,9 +656,17 @@ return view.extend({
 			E('div', { 'class': 'cq-hero' }, [
 				E('div', {}, [
 					E('div', { 'style': 'font-size:18px;font-weight:700;margin-bottom:4px;' }, 'CampusQoS · Rust + Aya eBPF 电竞智能流控中心'),
-					E('div', { 'style': 'font-size:12.5px;opacity:.75;' }, '双向 br-lan 原生 TCX 引擎 · 零 IFB 折返 · P0 游戏/语音自动识别与动态余量预留 · 5ms BPF Map 热生效 · 与 CampusGuard 防检测零冲突。')
+					E('div', { 'style': 'font-size:12.5px;opacity:.75;' }, '双向 br-lan 原生 clsact/TCX 引擎 · 零 IFB 折返 · P0 游戏/语音自动识别与动态余量预留 · 5ms BPF Map 热生效 · 与 CampusGuard 防检测零冲突。')
 				]),
-				E('div', { 'class': 'cq-ctrls' }, [intSel, pauseBtn])
+				E('div', { 'class': 'cq-ctrls' }, [
+					E('button', {
+						'type': 'button',
+						'class': 'cbi-button cbi-button-apply',
+						'click': function() { self._openSpeedtestModal(doRefresh); }
+					}, '⚡ 一键测速校准带宽'),
+					intSel,
+					pauseBtn
+				])
 			]),
 			E('div', { 'class': 'cq-bar' }, [
 				E('div', { 'class': 'cq-btns' }, [statusPill, gradePill, latPill, gamePill, capPill]),

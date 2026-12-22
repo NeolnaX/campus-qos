@@ -3,7 +3,7 @@
 
 'use strict';
 
-import { readfile } from 'fs';
+import { readfile, popen } from 'fs';
 import { cursor } from 'uci';
 
 function read_lease_map() {
@@ -76,6 +76,79 @@ const methods = {
 			u.commit('campusqos');
 			system('/etc/init.d/campusqos reload >/dev/null 2>&1');
 			return { ok: true, ip, dl_kbps: int(dl), ul_kbps: int(ul), priority: prio };
+		}
+	},
+
+	apply_caps: {
+		args: {
+			dl_mbps: 0,
+			ul_mbps: 0
+		},
+		call: function(req) {
+			let dl = +(req.args?.dl_mbps ?? 0);
+			let ul = +(req.args?.ul_mbps ?? 0);
+			if (dl < 0 || dl > 10000 || ul < 0 || ul > 10000)
+				return { ok: false, error: 'invalid bandwidth range (0..10000 Mbps)' };
+			const dl_s = sprintf('%.1f', dl);
+			const ul_s = sprintf('%.1f', ul);
+			const u = cursor();
+			u.load('campusqos');
+			u.set('campusqos', 'main', 'enabled', '1');
+			u.set('campusqos', 'main', 'dl_mbps', dl_s);
+			u.set('campusqos', 'main', 'ul_mbps', ul_s);
+			u.commit('campusqos');
+			system('/etc/init.d/campusqos reload >/dev/null 2>&1');
+			return { ok: true, dl_mbps: +dl_s, ul_mbps: +ul_s };
+		}
+	},
+
+	speedtest: {
+		args: {
+			url: ''
+		},
+		call: function(req) {
+			const custom = trim('' + (req.args?.url ?? ''));
+			const urls = [];
+			if (custom != '' && match(custom, /^https?:\/\/[A-Za-z0-9._:\/?&=+%-]{6,220}$/)) {
+				push(urls, { name: '自定义测速源', url: custom });
+			}
+			push(urls, { name: 'Cloudflare Edge', url: 'https://speed.cloudflare.com/__down?bytes=25000000' });
+			push(urls, { name: '阿里云镜像', url: 'https://mirrors.aliyun.com/ubuntu/ls-lR.gz' });
+			push(urls, { name: '腾讯云镜像', url: 'https://mirrors.cloud.tencent.com/ubuntu/ls-lR.gz' });
+
+			const u = cursor();
+			u.load('campusqos');
+			const cur_dl = +(u.get('campusqos', 'main', 'dl_mbps') || '0');
+			const cur_ul = +(u.get('campusqos', 'main', 'ul_mbps') || '0');
+
+			for (let cand in urls) {
+				const p = popen(`curl -sS -L --max-time 6 -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}' '${cand.url}' 2>/dev/null`, 'r');
+				if (!p) continue;
+				const out = trim(p.read('all') || '');
+				p.close();
+				const parts = split(out, /\s+/);
+				if (length(parts) < 4) continue;
+				const code = int(parts[0]);
+				const spd_bps = +parts[1];
+				const conn_ms = (+parts[2]) * 1000.0;
+				const bytes = +parts[3];
+				if ((code == 200 || code == 206) && spd_bps > 10000 && bytes >= 65536) {
+					const dl_mbps = (spd_bps * 8.0) / 1000000.0;
+					const rec_dl = max(5, int(dl_mbps * 0.92 + 0.5));
+					const rec_ul = cur_ul > 0 ? cur_ul : max(10, int(rec_dl * 0.35 + 0.5));
+					return {
+						ok: true,
+						source: cand.name,
+						dl_mbps: +(sprintf('%.2f', dl_mbps)),
+						connect_ms: +(sprintf('%.1f', conn_ms)),
+						bytes: int(bytes),
+						rec_dl_mbps: rec_dl,
+						rec_ul_mbps: rec_ul,
+						existing_dl_cap: cur_dl
+					};
+				}
+			}
+			return { ok: false, error: '测速源均不可达（请确认外网连通或填写内网测速 URL）' };
 		}
 	},
 
