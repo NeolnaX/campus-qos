@@ -121,7 +121,11 @@ fn main() {
         active_flow_cap = (snap.flow_dl_bps, snap.flow_ul_bps);
     }
 
-    let prober = LatencyProber::start(cur_policy.autorate.reflectors.clone(), Arc::clone(&probe_shutdown));
+    let prober = LatencyProber::start(
+        cur_policy.autorate.reflectors.clone(),
+        cur_policy.autorate.enabled,
+        Arc::clone(&probe_shutdown),
+    );
 
     let mut engine = match QosEbpfEngine::load_and_attach(&cli.ebpf_obj, &cli.iface, &cur_policy) {
         Ok(mut eng) => {
@@ -160,6 +164,7 @@ fn main() {
                     let new_base_dl = new_pol.global.dl_rate_bps;
                     let new_base_ul = new_pol.global.ul_rate_bps;
                     prober.update_reflectors(new_pol.autorate.reflectors.clone());
+                    prober.set_fast_mode(new_pol.autorate.enabled);
                     autorate.reconfigure(new_pol.autorate.clone());
                     let new_flow_cap = if new_pol.autorate.enabled {
                         let ar_st = autorate.status();
@@ -271,7 +276,7 @@ fn main() {
             last_export = Instant::now();
         }
 
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(250));
     }
 
     probe_shutdown.store(true, Ordering::SeqCst);

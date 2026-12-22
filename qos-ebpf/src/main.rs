@@ -3,7 +3,7 @@
 #![feature(core_intrinsics)]
 #![allow(internal_features)]
 
-use core::intrinsics::{atomic_cxchg, atomic_xadd, AtomicOrdering};
+use core::intrinsics::{atomic_cxchg, AtomicOrdering};
 
 use aya_ebpf::{
     bindings::TC_ACT_SHOT,
@@ -72,6 +72,18 @@ static CLIENT_STATE: LruHashMap<u32, ClientState> = LruHashMap::with_max_entries
 #[map]
 static CUSTOM_PORTS: HashMap<u32, u8> = HashMap::with_max_entries(256, 0);
 
+/// Optional fast-path skip flags populated by `qos-core` (0 = full backward-compatible lookups):
+/// bit 0 = skip `CLIENT_POLICY` HashMap lookup when no per-client rules exist;
+/// bit 1 = skip `CUSTOM_PORTS` HashMap lookups when no custom ports exist.
+#[map]
+static OPT_FLAGS: Array<u32> = Array::with_max_entries(1, 0);
+
+const OPT_SKIP_CLIENT_POLICY: u32 = 1 << 0;
+const OPT_SKIP_CUSTOM_PORTS: u32 = 1 << 1;
+
+const LAST_NOW_THROTTLE_NS: u64 = 250_000_000;
+const LAST_SEEN_THROTTLE_NS: u64 = 1_000_000_000;
+
 const EDT_PASS: u32 = 0;
 const EDT_MARK_ECN: u32 = 1;
 const EDT_DROP: u32 = 2;
@@ -96,27 +108,16 @@ fn is_local_or_multicast(ip_be: u32) -> bool {
 }
 
 #[inline(always)]
-fn matches_custom_port(proto: u8, sport: u16, dport: u16) -> bool {
+fn matches_custom_port(opt_flags: u32, proto: u8, sport: u16, dport: u16) -> bool {
+    if (opt_flags & OPT_SKIP_CUSTOM_PORTS) != 0 || (proto != IPPROTO_UDP && proto != IPPROTO_TCP) {
+        return false;
+    }
     let ks = custom_port_key(proto, sport);
     if unsafe { CUSTOM_PORTS.get(&ks) }.is_some() {
         return true;
     }
     let kd = custom_port_key(proto, dport);
     unsafe { CUSTOM_PORTS.get(&kd) }.is_some()
-}
-
-#[inline(always)]
-fn classify_p0(proto: u8, payload_hint: u16, sport: u16, dport: u16, client_prio: u32) -> bool {
-    let custom_hit = (proto == IPPROTO_UDP || proto == IPPROTO_TCP)
-        && matches_custom_port(proto, sport, dport);
-    classify_p0_packet(proto, payload_hint, sport, dport, client_prio, custom_hit)
-}
-
-#[inline(always)]
-fn atomic_add_u64(ptr: *mut u64, val: u64) {
-    unsafe {
-        let _ = atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(ptr, val);
-    }
 }
 
 #[inline(always)]
@@ -132,14 +133,28 @@ fn atomic_store_u64(ptr: *mut u64, val: u64) {
 }
 
 #[inline(always)]
-fn is_real_game_traffic(proto: u8, sport: u16, dport: u16, client_prio: u32) -> bool {
-    if client_prio == PRIO_GAMING_VIP {
+fn maybe_update_last_now(clk_ptr: *mut GlobalClock, now: u64) {
+    // Throttle shared cache-line writes to 4 Hz instead of per-packet so dual-core
+    // ingress/egress never bounce GLOBAL_CLOCK across cores on every packet.
+    let prev = unsafe { atomic_load_u64(&mut (*clk_ptr).last_now_ns) };
+    if now.saturating_sub(prev) >= LAST_NOW_THROTTLE_NS {
+        unsafe { atomic_store_u64(&mut (*clk_ptr).last_now_ns, now) };
+    }
+}
+
+#[inline(always)]
+fn is_real_game_traffic(
+    proto: u8,
+    sport: u16,
+    dport: u16,
+    client_prio: u32,
+    custom_hit: bool,
+) -> bool {
+    if client_prio == PRIO_GAMING_VIP || custom_hit {
         return true;
     }
     if proto == IPPROTO_UDP || proto == IPPROTO_TCP {
-        return is_realtime_game_port(proto, sport)
-            || is_realtime_game_port(proto, dport)
-            || matches_custom_port(proto, sport, dport);
+        return is_realtime_game_port(proto, sport) || is_realtime_game_port(proto, dport);
     }
     false
 }
@@ -487,35 +502,45 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
         (0, 0)
     };
 
+    let opt_flags = match OPT_FLAGS.get_ptr(0) {
+        Some(p) => unsafe { *p },
+        None => 0,
+    };
     let client_ip = if is_download {
         read_be32(&hdr, ETH_HDR_LEN + 36)
     } else {
         read_be32(&hdr, ETH_HDR_LEN + 20)
     };
-    let (client_prio, client_rate) = match CLIENT_POLICY.get_ptr(&client_ip) {
-        Some(p) => unsafe {
-            (
-                (*p).priority,
-                if is_download {
-                    (*p).dl_rate_bps
-                } else {
-                    (*p).ul_rate_bps
-                },
-            )
-        },
-        None => (0, 0),
+    let (client_prio, client_rate) = if (opt_flags & OPT_SKIP_CLIENT_POLICY) == 0 {
+        match CLIENT_POLICY.get_ptr(&client_ip) {
+            Some(p) => unsafe {
+                (
+                    (*p).priority,
+                    if is_download {
+                        (*p).dl_rate_bps
+                    } else {
+                        (*p).ul_rate_bps
+                    },
+                )
+            },
+            None => (0, 0),
+        }
+    } else {
+        (0, 0)
     };
 
     let game_prio_enabled = unsafe { (*cfg_ptr).game_prio_enabled };
-    let is_p0 = game_prio_enabled != 0 && classify_p0(proto, ip_equiv_len, sport, dport, client_prio);
+    let custom_hit = matches_custom_port(opt_flags, proto, sport, dport);
+    let is_p0 = game_prio_enabled != 0
+        && classify_p0_packet(proto, ip_equiv_len, sport, dport, client_prio, custom_hit);
     let is_media = !is_p0 && ((unsafe { (*ctx.skb.skb).mark } & SKB_MARK_MEDIA_LIVE) != 0);
     let is_pure_tcp_ack = !is_non_initial_frag && proto == IPPROTO_TCP && payload_len <= 32;
     let is_real_game = !is_non_initial_frag
         && !is_pure_tcp_ack
-        && is_real_game_traffic(proto, sport, dport, client_prio);
+        && is_real_game_traffic(proto, sport, dport, client_prio, custom_hit);
 
+    maybe_update_last_now(clk_ptr, now);
     unsafe {
-        atomic_store_u64(&mut (*clk_ptr).last_now_ns, now);
         (*gs_ptr).ipv6_pkts += 1;
         (*gs_ptr).ipv6_bytes += pkt_len;
         if is_download {
@@ -601,11 +626,11 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
             if verdict == EDT_DROP {
                 unsafe {
                     if is_download {
-                        atomic_add_u64(&mut (*cs_ptr).dl_dropped, 1);
+                        (*cs_ptr).dl_dropped += 1;
                         (*gs_ptr).total_dl_dropped += 1;
                         (*gs_ptr).per_ip_dl_dropped += 1;
                     } else {
-                        atomic_add_u64(&mut (*cs_ptr).ul_dropped, 1);
+                        (*cs_ptr).ul_dropped += 1;
                         (*gs_ptr).total_ul_dropped += 1;
                         (*gs_ptr).per_ip_ul_dropped += 1;
                     }
@@ -703,18 +728,35 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         None => return TC_ACT_OK,
     };
 
-    let mut hdr = [0u8; 34];
-    if unsafe {
-        bpf_skb_load_bytes(
-            ctx.skb.skb as *const _,
-            0,
-            hdr.as_mut_ptr() as *mut _,
-            34,
-        )
-    } < 0
-    {
-        return TC_ACT_OK;
-    }
+    let skb_len = ctx.len() as u64;
+    let mut hdr = [0u8; 38];
+    let loaded_l4 = if skb_len >= 38 {
+        if unsafe {
+            bpf_skb_load_bytes(
+                ctx.skb.skb as *const _,
+                0,
+                hdr.as_mut_ptr() as *mut _,
+                38,
+            )
+        } < 0
+        {
+            return TC_ACT_OK;
+        }
+        true
+    } else {
+        if unsafe {
+            bpf_skb_load_bytes(
+                ctx.skb.skb as *const _,
+                0,
+                hdr.as_mut_ptr() as *mut _,
+                34,
+            )
+        } < 0
+        {
+            return TC_ACT_OK;
+        }
+        false
+    };
 
     let ver_ihl = hdr[ETH_HDR_LEN];
     if (ver_ihl >> 4) != 4 {
@@ -763,49 +805,63 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         return TC_ACT_OK;
     }
 
-    let mut ports = [0u8; 4];
     let (sport, dport) = if !is_non_initial_frag && (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
-        let l4_off = (ETH_HDR_LEN + ihl) as u32;
-        if unsafe {
-            bpf_skb_load_bytes(
-                ctx.skb.skb as *const _,
-                l4_off,
-                ports.as_mut_ptr() as *mut _,
-                4,
-            )
-        } == 0
-        {
-            (read_be16(&ports, 0), read_be16(&ports, 2))
+        if loaded_l4 && ihl == 20 {
+            (read_be16(&hdr, 34), read_be16(&hdr, 36))
         } else {
-            (0, 0)
+            let mut ports = [0u8; 4];
+            let l4_off = (ETH_HDR_LEN + ihl) as u32;
+            if unsafe {
+                bpf_skb_load_bytes(
+                    ctx.skb.skb as *const _,
+                    l4_off,
+                    ports.as_mut_ptr() as *mut _,
+                    4,
+                )
+            } == 0
+            {
+                (read_be16(&ports, 0), read_be16(&ports, 2))
+            } else {
+                (0, 0)
+            }
         }
     } else {
         (0, 0)
     };
 
-    let pkt_len = (ctx.len() as u64).max(ip_len as u64);
+    let pkt_len = skb_len.max(ip_len as u64);
     let now = unsafe { bpf_ktime_get_ns() };
 
-    let (client_prio, client_rate) = match CLIENT_POLICY.get_ptr(&client_ip) {
-        Some(p) => unsafe {
-            (
-                (*p).priority,
-                if is_download {
-                    (*p).dl_rate_bps
-                } else {
-                    (*p).ul_rate_bps
-                },
-            )
-        },
-        None => (0, 0),
+    let opt_flags = match OPT_FLAGS.get_ptr(0) {
+        Some(p) => unsafe { *p },
+        None => 0,
+    };
+    let (client_prio, client_rate) = if (opt_flags & OPT_SKIP_CLIENT_POLICY) == 0 {
+        match CLIENT_POLICY.get_ptr(&client_ip) {
+            Some(p) => unsafe {
+                (
+                    (*p).priority,
+                    if is_download {
+                        (*p).dl_rate_bps
+                    } else {
+                        (*p).ul_rate_bps
+                    },
+                )
+            },
+            None => (0, 0),
+        }
+    } else {
+        (0, 0)
     };
     let game_prio_enabled = unsafe { (*cfg_ptr).game_prio_enabled };
-    let is_p0 = game_prio_enabled != 0 && classify_p0(proto, ip_len, sport, dport, client_prio);
+    let custom_hit = matches_custom_port(opt_flags, proto, sport, dport);
+    let is_p0 = game_prio_enabled != 0
+        && classify_p0_packet(proto, ip_len, sport, dport, client_prio, custom_hit);
     let is_media = !is_p0 && ((unsafe { (*ctx.skb.skb).mark } & SKB_MARK_MEDIA_LIVE) != 0);
     let is_pure_tcp_ack = !is_non_initial_frag && proto == IPPROTO_TCP && ip_len <= 72;
     let is_real_game = !is_non_initial_frag
         && !is_pure_tcp_ack
-        && is_real_game_traffic(proto, sport, dport, client_prio);
+        && is_real_game_traffic(proto, sport, dport, client_prio, custom_hit);
 
     let cs_ptr = match CLIENT_STATE.get_ptr_mut(&client_ip) {
         Some(p) => p,
@@ -818,28 +874,30 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         }
     };
 
+    maybe_update_last_now(clk_ptr, now);
     unsafe {
-        atomic_store_u64(&mut (*clk_ptr).last_now_ns, now);
-        atomic_store_u64(&mut (*cs_ptr).last_seen_ns, now);
+        if now.saturating_sub((*cs_ptr).last_seen_ns) >= LAST_SEEN_THROTTLE_NS {
+            (*cs_ptr).last_seen_ns = now;
+        }
         if is_download {
-            atomic_add_u64(&mut (*cs_ptr).rx_bytes, pkt_len);
-            atomic_add_u64(&mut (*cs_ptr).rx_pkts, 1);
+            (*cs_ptr).rx_bytes += pkt_len;
+            (*cs_ptr).rx_pkts += 1;
             (*gs_ptr).total_rx_bytes += pkt_len;
             (*gs_ptr).total_rx_pkts += 1;
         } else {
-            atomic_add_u64(&mut (*cs_ptr).tx_bytes, pkt_len);
-            atomic_add_u64(&mut (*cs_ptr).tx_pkts, 1);
+            (*cs_ptr).tx_bytes += pkt_len;
+            (*cs_ptr).tx_pkts += 1;
             (*gs_ptr).total_tx_bytes += pkt_len;
             (*gs_ptr).total_tx_pkts += 1;
         }
 
         // Protocol counters
         if proto == IPPROTO_TCP {
-            atomic_add_u64(&mut (*cs_ptr).tcp_pkts, 1);
+            (*cs_ptr).tcp_pkts += 1;
             (*gs_ptr).tcp_pkts += 1;
             (*gs_ptr).tcp_bytes += pkt_len;
         } else if proto == IPPROTO_UDP {
-            atomic_add_u64(&mut (*cs_ptr).udp_pkts, 1);
+            (*cs_ptr).udp_pkts += 1;
             (*gs_ptr).udp_pkts += 1;
             (*gs_ptr).udp_bytes += pkt_len;
         } else if proto == IPPROTO_ICMP {
@@ -864,8 +922,8 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
             if is_pure_tcp_ack {
                 (*gs_ptr).total_ack_pkts += 1;
             } else if is_real_game {
-                atomic_add_u64(&mut (*cs_ptr).game_pkts, 1);
-                atomic_add_u64(&mut (*cs_ptr).game_bytes, pkt_len);
+                (*cs_ptr).game_pkts += 1;
+                (*cs_ptr).game_bytes += pkt_len;
                 (*gs_ptr).total_game_pkts += 1;
                 (*gs_ptr).total_game_bytes += pkt_len;
                 record_real_game_pkt(now);
@@ -910,11 +968,11 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         if verdict == EDT_DROP {
             unsafe {
                 if is_download {
-                    atomic_add_u64(&mut (*cs_ptr).dl_dropped, 1);
+                    (*cs_ptr).dl_dropped += 1;
                     (*gs_ptr).total_dl_dropped += 1;
                     (*gs_ptr).per_ip_dl_dropped += 1;
                 } else {
-                    atomic_add_u64(&mut (*cs_ptr).ul_dropped, 1);
+                    (*cs_ptr).ul_dropped += 1;
                     (*gs_ptr).total_ul_dropped += 1;
                     (*gs_ptr).per_ip_ul_dropped += 1;
                 }
@@ -984,11 +1042,11 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         if flow_verdict == EDT_DROP {
             unsafe {
                 if is_download {
-                    atomic_add_u64(&mut (*cs_ptr).dl_dropped, 1);
+                    (*cs_ptr).dl_dropped += 1;
                     (*gs_ptr).total_dl_dropped += 1;
                     (*gs_ptr).global_dl_dropped += 1;
                 } else {
-                    atomic_add_u64(&mut (*cs_ptr).ul_dropped, 1);
+                    (*cs_ptr).ul_dropped += 1;
                     (*gs_ptr).total_ul_dropped += 1;
                     (*gs_ptr).global_ul_dropped += 1;
                 }
@@ -1023,11 +1081,11 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         if verdict == EDT_DROP {
             unsafe {
                 if is_download {
-                    atomic_add_u64(&mut (*cs_ptr).dl_dropped, 1);
+                    (*cs_ptr).dl_dropped += 1;
                     (*gs_ptr).total_dl_dropped += 1;
                     (*gs_ptr).global_dl_dropped += 1;
                 } else {
-                    atomic_add_u64(&mut (*cs_ptr).ul_dropped, 1);
+                    (*cs_ptr).ul_dropped += 1;
                     (*gs_ptr).total_ul_dropped += 1;
                     (*gs_ptr).global_ul_dropped += 1;
                 }
@@ -1053,20 +1111,20 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
         return TC_ACT_OK;
     }
 
-    let mut eth = [0u8; 14];
+    let mut eth_type = [0u8; 2];
     if unsafe {
         bpf_skb_load_bytes(
             ctx.skb.skb as *const _,
-            0,
-            eth.as_mut_ptr() as *mut _,
-            14,
+            12,
+            eth_type.as_mut_ptr() as *mut _,
+            2,
         )
     } < 0
     {
         return TC_ACT_OK;
     }
 
-    let eth_proto = read_be16(&eth, 12);
+    let eth_proto = read_be16(&eth_type, 0);
     if eth_proto == ETH_P_IPV6 {
         return handle_ipv6(ctx, is_download);
     }

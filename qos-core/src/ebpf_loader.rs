@@ -113,6 +113,20 @@ impl QosEbpfEngine {
                 self.active_port_keys = new_ports;
             }
         }
+
+        // Populate optional OPT_FLAGS so eBPF skips empty CLIENT_POLICY / CUSTOM_PORTS HashMaps
+        if let Some(omap_raw) = self.bpf.map_mut("OPT_FLAGS") {
+            if let Ok(mut omap) = Array::<_, u32>::try_from(omap_raw) {
+                let mut flags = 0u32;
+                if self.active_policy_keys.is_empty() {
+                    flags |= 1 << 0; // OPT_SKIP_CLIENT_POLICY
+                }
+                if self.active_port_keys.is_empty() {
+                    flags |= 1 << 1; // OPT_SKIP_CUSTOM_PORTS
+                }
+                let _ = omap.set(0, flags, 0);
+            }
+        }
         Ok(())
     }
 

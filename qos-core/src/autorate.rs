@@ -207,7 +207,9 @@ fn probe_icmp_once(fd: libc::c_int, dst: Ipv4Addr, ident: u16, seq: u16) -> Opti
 
     let deadline = Instant::now() + Duration::from_millis(250);
     let mut rbuf = [0u8; 256];
-    while Instant::now() < deadline {
+    let mut recv_iters = 0u32;
+    while Instant::now() < deadline && recv_iters < 8 {
+        recv_iters += 1;
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -218,7 +220,7 @@ fn probe_icmp_once(fd: libc::c_int, dst: Ipv4Addr, ident: u16, seq: u16) -> Opti
             .as_millis()
             .min(250) as libc::c_int;
         let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms.max(1)) };
-        if rc <= 0 {
+        if rc <= 0 || (pfd.revents & libc::POLLIN) == 0 {
             break;
         }
         let n = unsafe {
@@ -226,9 +228,12 @@ fn probe_icmp_once(fd: libc::c_int, dst: Ipv4Addr, ident: u16, seq: u16) -> Opti
                 fd,
                 rbuf.as_mut_ptr() as *mut libc::c_void,
                 rbuf.len(),
-                0,
+                libc::MSG_DONTWAIT,
             )
         };
+        if n <= 0 {
+            break;
+        }
         if n < 28 {
             continue;
         }
@@ -252,15 +257,22 @@ fn probe_icmp_once(fd: libc::c_int, dst: Ipv4Addr, ident: u16, seq: u16) -> Opti
 pub struct LatencyProber {
     state: Arc<Mutex<ProbeState>>,
     reflectors: Arc<Mutex<Vec<Ipv4Addr>>>,
+    fast_mode: Arc<AtomicBool>,
     _handle: Option<thread::JoinHandle<()>>,
 }
 
 impl LatencyProber {
-    pub fn start(initial_reflectors: Vec<Ipv4Addr>, shutdown: Arc<AtomicBool>) -> Self {
+    pub fn start(
+        initial_reflectors: Vec<Ipv4Addr>,
+        fast_mode: bool,
+        shutdown: Arc<AtomicBool>,
+    ) -> Self {
         let state = Arc::new(Mutex::new(ProbeState::default()));
         let reflectors = Arc::new(Mutex::new(initial_reflectors));
+        let fast_flag = Arc::new(AtomicBool::new(fast_mode));
         let st_bg = Arc::clone(&state);
         let ref_bg = Arc::clone(&reflectors);
+        let fast_bg = Arc::clone(&fast_flag);
 
         let handle = thread::Builder::new()
             .name("qos-probe".into())
@@ -293,12 +305,15 @@ impl LatencyProber {
                             st.record_sample(rtt, ip);
                         }
                     }
-                    // Sleep 500ms in 100ms chunks for fast shutdown
-                    for _ in 0..5 {
+                    // 500ms cadence when AutoRate is active; 3000ms telemetry cadence otherwise
+                    // to keep background CPU near 0% on dual-core ARM routers.
+                    let chunks = if fast_bg.load(Ordering::Relaxed) { 5 } else { 15 };
+                    let chunk_ms = if fast_bg.load(Ordering::Relaxed) { 100 } else { 200 };
+                    for _ in 0..chunks {
                         if shutdown.load(Ordering::Relaxed) {
                             break;
                         }
-                        thread::sleep(Duration::from_millis(100));
+                        thread::sleep(Duration::from_millis(chunk_ms));
                     }
                 }
                 unsafe { libc::close(fd) };
@@ -308,8 +323,13 @@ impl LatencyProber {
         Self {
             state,
             reflectors,
+            fast_mode: fast_flag,
             _handle: handle,
         }
+    }
+
+    pub fn set_fast_mode(&self, enabled: bool) {
+        self.fast_mode.store(enabled, Ordering::Relaxed);
     }
 
     pub fn update_reflectors(&self, list: Vec<Ipv4Addr>) {
