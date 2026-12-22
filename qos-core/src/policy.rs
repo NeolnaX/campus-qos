@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use qos_common::{
     custom_port_key, ClientPolicy, GlobalConfig, DEFAULT_BURST_HORIZON_NS,
@@ -9,11 +9,13 @@ use qos_common::{
 };
 
 use crate::autorate::AutoRateConfig;
+use crate::mwan_sync::MwanSyncConfig;
 
 #[derive(Clone, Debug, Default)]
 pub struct LoadedPolicy {
     pub global: GlobalConfig,
     pub autorate: AutoRateConfig,
+    pub mwan_sync: MwanSyncConfig,
     pub clients: HashMap<u32, ClientPolicy>,
     /// Custom P0 gaming/voice ports keyed by `(proto << 16) | port`.
     pub custom_ports: HashSet<u32>,
@@ -51,6 +53,7 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
     let mut out = LoadedPolicy {
         global: GlobalConfig::default(),
         autorate: AutoRateConfig::default(),
+        mwan_sync: MwanSyncConfig::default(),
         clients: HashMap::new(),
         custom_ports: HashSet::new(),
     };
@@ -142,6 +145,13 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
                                 out.custom_ports.insert(custom_port_key(6, port));
                             }
                         }
+                    }
+                }
+                "mwan_sync" => out.mwan_sync.enabled = val == "1" || val == "true",
+                "mwan_flow_cap" => out.mwan_sync.flow_cap_enabled = val != "0" && val != "false",
+                "mwan_stats_file" => {
+                    if !val.is_empty() {
+                        out.mwan_sync.stats_path = PathBuf::from(val);
                     }
                 }
                 "autorate" => out.autorate.enabled = val == "1" || val == "true",

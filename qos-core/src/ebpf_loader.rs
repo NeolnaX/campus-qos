@@ -128,6 +128,21 @@ impl QosEbpfEngine {
         Ok(())
     }
 
+    /// Updates optional `FLOW_CAP` BPF map (`[0]=dl_bps, [1]=ul_bps`) for multi-WAN per-flow protection.
+    /// Gracefully no-ops if an older eBPF ELF without `FLOW_CAP` is loaded.
+    pub fn update_flow_cap(&mut self, flow_dl_bps: u64, flow_ul_bps: u64) -> Result<(), String> {
+        if let Some(raw) = self.bpf.map_mut("FLOW_CAP") {
+            let mut fmap: Array<_, u64> = raw
+                .try_into()
+                .map_err(|e| format!("FLOW_CAP cast failed: {e}"))?;
+            fmap.set(0, flow_dl_bps, 0)
+                .map_err(|e| format!("FLOW_CAP[0] set failed: {e}"))?;
+            fmap.set(1, flow_ul_bps, 0)
+                .map_err(|e| format!("FLOW_CAP[1] set failed: {e}"))?;
+        }
+        Ok(())
+    }
+
     pub fn read_global_state(&self) -> GlobalState {
         let mut agg = GlobalState::default();
         if let Some(map) = self.bpf.map("GLOBAL_CLOCK") {

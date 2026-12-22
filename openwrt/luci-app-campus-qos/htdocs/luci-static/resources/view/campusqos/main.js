@@ -21,7 +21,7 @@ var callSpeedtest = rpc.declare({
 var callApplyCaps = rpc.declare({
 	object: 'luci.campusqos',
 	method: 'apply_caps',
-	params: [ 'dl_mbps', 'ul_mbps' ],
+	params: [ 'dl_mbps', 'ul_mbps', 'mwan_sync', 'mwan_flow_cap' ],
 	expect: {}
 });
 
@@ -172,9 +172,34 @@ return view.extend({
 			'placeholder': '留空自动使用内置测速源（Cloudflare / 阿里 / 腾讯镜像）'
 		});
 		var statusBox = E('div', { 'style': 'padding:10px 12px;border-radius:8px;border:1px solid rgba(128,128,128,.25);background:rgba(128,128,128,.05);font-size:12.5px;line-height:1.6;' },
-			'点击「开始 6 秒测速」，自动测量当前实际带宽并计算 92% 防 Bufferbloat 推荐整形上限。');
+			'点击「开始 6 秒测速」，自动测量当前带宽（检测到 CampusMWAN 加权多线时自动多口并发实测并汇总聚合总速）。');
+		var dlLbl = E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '推荐下行上限 (Mbps)');
+		var ulLbl = E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '推荐上行上限 (Mbps，可按实测微调)');
 		var dlInp = E('input', { 'type': 'number', 'step': '0.5', 'min': '0', 'max': '10000', 'class': 'cbi-input-text', 'placeholder': '下行 Mbps' });
 		var ulInp = E('input', { 'type': 'number', 'step': '0.5', 'min': '0', 'max': '10000', 'class': 'cbi-input-text', 'placeholder': '上行 Mbps' });
+		var lastStRes = null;
+		var mwanSyncCb = E('input', {
+			'type': 'checkbox',
+			'checked': 'checked',
+			'change': function() {
+				if (!lastStRes || !lastStRes.mwan_multi) return;
+				if (mwanSyncCb.checked) {
+					dlLbl.textContent = '单线基准下行上限 (Mbps，MWAN 将自动 × ' + lastStRes.healthy_wans + ' 线)';
+					ulLbl.textContent = '单线基准上行上限 (Mbps，MWAN 将自动 × ' + lastStRes.healthy_wans + ' 线)';
+					dlInp.value = String(lastStRes.rec_per_wan_dl_mbps);
+					ulInp.value = String(lastStRes.rec_per_wan_ul_mbps);
+				} else {
+					dlLbl.textContent = '静态聚合总下行上限 (Mbps)';
+					ulLbl.textContent = '静态聚合总上行上限 (Mbps)';
+					dlInp.value = String(lastStRes.rec_agg_dl_mbps);
+					ulInp.value = String(lastStRes.rec_agg_ul_mbps);
+				}
+			}
+		});
+		var mwanSyncWrap = E('label', { 'style': 'display:none;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;padding:8px 10px;border-radius:8px;border:1px solid rgba(59,130,246,.32);background:rgba(59,130,246,.08);' }, [
+			mwanSyncCb,
+			E('span', {}, '启用 CampusMWAN 动态联动（填单线带宽，随在线线路数自动伸缩 + 单流防爆保护）')
+		]);
 		var applyBtn = E('button', {
 			'type': 'button',
 			'class': 'cbi-button cbi-button-apply',
@@ -182,11 +207,14 @@ return view.extend({
 			'click': function() {
 				var d = Math.max(0, parseFloat(dlInp.value) || 0);
 				var u = Math.max(0, parseFloat(ulInp.value) || 0);
+				var ms = (lastStRes && lastStRes.mwan_multi) ? (mwanSyncCb.checked ? 1 : 0) : -1;
+				var mf = (ms === 1) ? 1 : -1;
 				applyBtn.disabled = true;
-				callApplyCaps(d, u).then(function(r) {
+				callApplyCaps(d, u, ms, mf).then(function(r) {
 					ui.hideModal();
+					var extra = (r && r.mwan_sync) ? '（已开启 MWAN 动态伸缩 + 单流防爆）' : '';
 					ui.addNotification(null, E('p', r && r.ok
-						? ('已写入并 5ms 热生效全局整形上限：下行 ' + r.dl_mbps + ' Mbps / 上行 ' + r.ul_mbps + ' Mbps')
+						? ('已写入并 5ms 热生效：下行 ' + r.dl_mbps + ' Mbps / 上行 ' + r.ul_mbps + ' Mbps' + extra)
 						: ('写入失败：' + ((r && r.error) || '未知错误'))), r && r.ok ? 'info' : 'error');
 					if (onDone) onDone();
 				});
@@ -199,24 +227,46 @@ return view.extend({
 			'click': function() {
 				runBtn.disabled = true;
 				runBtn.textContent = '正在测速 (~6s)...';
-				statusBox.textContent = '正在下载采样测速，请稍候 3–6 秒...';
+				statusBox.textContent = '正在并发下载采样测速，请稍候 3–6 秒...';
 				callSpeedtest(urlInp.value || '').then(function(res) {
 					runBtn.disabled = false;
 					runBtn.textContent = '重新测速';
 					if (res && res.ok) {
-						var note = res.existing_dl_cap > 0
-							? ('（注意：当前已开启 ' + res.existing_dl_cap + ' Mbps 下行限速，如需测裸带宽请先临时将下行上限设为 0）')
-							: '';
+						lastStRes = res;
 						statusBox.innerHTML = '';
-						statusBox.appendChild(E('div', {}, [
-							E('strong', { 'style': 'color:#10b981;' }, '测速完成 · ' + res.source),
-							'：实测下行 ', E('strong', {}, Number(res.dl_mbps).toFixed(1) + ' Mbps'),
-							'（建连 ' + Number(res.connect_ms).toFixed(1) + ' ms）→ 推荐 92% 整形值：',
-							E('strong', { 'style': 'color:#3b82f6;' }, res.rec_dl_mbps + ' Mbps')
-						]));
-						if (note) statusBox.appendChild(E('div', { 'style': 'opacity:.75;margin-top:4px;font-size:12px;' }, note));
-						dlInp.value = String(res.rec_dl_mbps);
-						ulInp.value = String(res.rec_ul_mbps);
+						if (res.mwan_multi) {
+							statusBox.appendChild(E('div', {}, [
+								E('strong', { 'style': 'color:#10b981;' }, '多线并发测速完成 · ' + res.source),
+								'（', res.ok_wans + '/' + res.healthy_wans + ' 条线有效）：聚合实测 ',
+								E('strong', { 'style': 'color:#3b82f6;' }, Number(res.dl_mbps).toFixed(1) + ' Mbps'),
+								' · 单线均值 ', E('strong', {}, Number(res.per_wan_dl_mbps).toFixed(1) + ' Mbps')
+							]));
+							var pills = (res.wans || []).map(function(w) {
+								return E('span', {
+									'class': 'cq-pill ' + (w.ok ? 'ok' : 'bulk'),
+									'style': 'margin-top:6px;font-size:11.5px;'
+								}, w.name + ' (' + w.dev + '): ' + (w.ok ? (Number(w.dl_mbps).toFixed(1) + ' Mbps') : '超时/无速'));
+							});
+							statusBox.appendChild(E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;' }, pills));
+							mwanSyncWrap.style.display = 'flex';
+							mwanSyncCb.checked = true;
+							dlLbl.textContent = '单线基准下行上限 (Mbps，MWAN 将自动 × ' + res.healthy_wans + ' 线)';
+							ulLbl.textContent = '单线基准上行上限 (Mbps，MWAN 将自动 × ' + res.healthy_wans + ' 线)';
+							dlInp.value = String(res.rec_per_wan_dl_mbps);
+							ulInp.value = String(res.rec_per_wan_ul_mbps);
+						} else {
+							mwanSyncWrap.style.display = 'none';
+							dlLbl.textContent = '推荐下行上限 (Mbps)';
+							ulLbl.textContent = '推荐上行上限 (Mbps，可按实测微调)';
+							statusBox.appendChild(E('div', {}, [
+								E('strong', { 'style': 'color:#10b981;' }, '测速完成 · ' + res.source),
+								'：实测下行 ', E('strong', {}, Number(res.dl_mbps).toFixed(1) + ' Mbps'),
+								'（建连 ' + Number(res.connect_ms).toFixed(1) + ' ms）→ 推荐 92% 整形值：',
+								E('strong', { 'style': 'color:#3b82f6;' }, res.rec_dl_mbps + ' Mbps')
+							]));
+							dlInp.value = String(res.rec_dl_mbps);
+							ulInp.value = String(res.rec_ul_mbps);
+						}
 						applyBtn.disabled = false;
 					} else {
 						statusBox.textContent = '测速失败：' + ((res && res.error) || '请检查外网连接');
@@ -233,9 +283,10 @@ return view.extend({
 			E('div', { 'style': 'display:grid;gap:10px;margin:8px 0 14px;' }, [
 				E('label', {}, [E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '测速下载源（可选，支持校内高速镜像 URL）'), urlInp]),
 				statusBox,
+				mwanSyncWrap,
 				E('div', { 'style': 'display:grid;grid-template-columns:1fr 1fr;gap:10px;' }, [
-					E('label', {}, [E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '推荐下行上限 (Mbps)'), dlInp]),
-					E('label', {}, [E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '推荐上行上限 (Mbps，可按实测微调)'), ulInp])
+					E('label', {}, [dlLbl, dlInp]),
+					E('label', {}, [ulLbl, ulInp])
 				])
 			]),
 			E('div', { 'class': 'right' }, [
@@ -326,6 +377,7 @@ return view.extend({
 		var gradePill = E('span', { 'class': 'cq-pill ok' }, '评级 -');
 		var latPill = E('span', { 'class': 'cq-pill info' }, 'RTT - ms');
 		var gamePill = E('span', { 'class': 'cq-pill info' }, '电竞通道就绪');
+		var mwanPill = E('span', { 'class': 'cq-pill ok', 'style': 'display:none;' }, 'MWAN 联动');
 		var capPill = E('span', { 'class': 'cq-pill' }, '全局上限: 不限速');
 		var rttPill = E('span', { 'class': 'cq-pill info' }, 'RPC - ms');
 
@@ -511,6 +563,7 @@ return view.extend({
 			var sz = d.pkt_sizes || {};
 			var lat = d.latency || {};
 			var ar = d.autorate || {};
+			var mw = d.mwan || {};
 			var cls = d.clients || [];
 
 			// Top status strip
@@ -539,6 +592,26 @@ return view.extend({
 				? (arTag + '上限: ↓' + fmtRate(cfg.eff_dl_bps || cfg.dl_rate_bps) + ' / ↑' + fmtRate(cfg.eff_ul_bps || cfg.ul_rate_bps))
 				: '全局上限: 监控模式（不限速）';
 			capPill.textContent = capTxt;
+
+			if (mw.detected) {
+				mwanPill.style.display = '';
+				if (mw.sync_enabled && mw.scale_factor >= 2) {
+					mwanPill.className = 'cq-pill ok';
+					var fStr = (mw.flow_dl_bps > 0) ? (' · 单流≤' + fmtRate(mw.flow_dl_bps)) : '';
+					mwanPill.textContent = 'MWAN 联动 · ' + mw.healthy_wans + '/' + mw.configured_wans + ' 线聚合 (×' + mw.scale_factor + fStr + ')';
+				} else if (mw.sync_enabled) {
+					mwanPill.className = 'cq-pill info';
+					mwanPill.textContent = 'MWAN 联动待命 (' + mw.healthy_wans + '/' + mw.configured_wans + ' 线 · ' + (mw.mode || '-') + ')';
+				} else if (mw.healthy_wans >= 2 && mw.mode === 'weighted') {
+					mwanPill.className = 'cq-pill warn';
+					mwanPill.textContent = '检测到 MWAN ' + mw.healthy_wans + ' 线均衡 · 可开启下方联动';
+				} else {
+					mwanPill.style.display = 'none';
+				}
+			} else {
+				mwanPill.style.display = 'none';
+			}
+
 			rttPill.textContent = 'RPC ' + (rtt > 0 ? rtt.toFixed(1) : '<1') + ' ms · 运行 ' + fmtDuration(d.uptime_s || 0);
 
 			// 6 KPI Cards
@@ -669,7 +742,7 @@ return view.extend({
 				])
 			]),
 			E('div', { 'class': 'cq-bar' }, [
-				E('div', { 'class': 'cq-btns' }, [statusPill, gradePill, latPill, gamePill, capPill]),
+				E('div', { 'class': 'cq-btns' }, [statusPill, gradePill, latPill, gamePill, mwanPill, capPill]),
 				rttPill
 			]),
 			E('div', { 'class': 'cq-grid' }, [kDl.node, kUl.node, kGm.node, kDr.node, kPr.node, kCl.node]),
@@ -730,12 +803,18 @@ return view.extend({
 		s = m.section(form.NamedSection, 'main', 'main', _('全局带宽上限与电竞护航参数'));
 		var o = s.option(form.Flag, 'enabled', _('启用 CampusQoS eBPF 引擎')); o.rmempty = false;
 		o = s.option(form.Value, 'iface', _('挂载网桥接口')); o.default = 'br-lan';
-		o = s.option(form.Value, 'dl_mbps', _('总下行带宽上限 (Mbps，0=仅监控不限速)'),
-			_('建议设为实测宽带下行的 92%–95%（如千兆设 900，百兆设 95）以彻底消除 Bufferbloat。'));
+		o = s.option(form.Value, 'dl_mbps', _('下行带宽上限 (Mbps，0=仅监控不限速)'),
+			_('单线模式填总下行 × 92%；开启下方「CampusMWAN 多线动态联动」后填单条线路下行 × 92%（自动按在线健康线路数动态 × N）。'));
 		o.datatype = 'ufloat'; o.default = '0';
-		o = s.option(form.Value, 'ul_mbps', _('总上行带宽上限 (Mbps，0=不限速)'),
-			_('建议设为实测上行的 90%–95%，防止满载上传把游戏 Ping 顶爆。'));
+		o = s.option(form.Value, 'ul_mbps', _('上行带宽上限 (Mbps，0=不限速)'),
+			_('单线模式填总上行 × 92%；开启「CampusMWAN 多线动态联动」后填单条线路上行 × 92%。'));
 		o.datatype = 'ufloat'; o.default = '0';
+		o = s.option(form.Flag, 'mwan_sync', _('启用 CampusMWAN 多线动态联动（自动按在线线路数伸缩带宽）'),
+			_('开启后每秒同步 CampusMWAN 在线健康出口数：加权多线自动将上方单线带宽 × N（例如 3 线 × 46M = 138M），掉线 1 条秒级缩容，恢复秒级回弹。'));
+		o.rmempty = false; o.default = '1';
+		o = s.option(form.Flag, 'mwan_flow_cap', _('多线单流防爆保护（单条大象流封顶单线带宽）'),
+			_('2 线及以上叠加时，通过 eBPF FLOW_CAP 将单条 TCP/UDP 下载流限制在单线带宽内，防止单连接把某一条校园网线路塞满拖慢游戏，同时多线程仍可跑满 N 线总速。'));
+		o.rmempty = false; o.default = '1'; o.depends('mwan_sync', '1');
 		o = s.option(form.Flag, 'game_prio', _('启用 P0 电竞极速通道（无畏契约 / Deadlock / Steam / Vivox / ACK）')); o.rmempty = false;
 		o = s.option(form.Value, 'game_reserve_pct', _('检测到游戏活跃时动态预留带宽余量 (%)'),
 			_('游戏活跃期间自动压低大象流上限，游戏结束后 3 秒恢复 100% 满速。'));

@@ -53,6 +53,13 @@ static SCRATCH: PerCpuArray<QosScratch> = PerCpuArray::with_max_entries(1, 0);
 #[map]
 static FLOW_CLOCK: LruHashMap<u32, FlowClock> = LruHashMap::with_max_entries(4096, 0);
 
+/// Optional per-flow rate ceiling (`[0]` = download bytes/sec, `[1]` = upload bytes/sec).
+/// Populated by `qos-core` when CampusMWAN multi-WAN synergy is active (`>= 2` healthy lines)
+/// so a single elephant TCP/UDP flow cannot saturate one WAN link while aggregate multi-flow
+/// traffic still reaches the full `N * per_wan_rate` global ceiling. `0` = use `global_rate`.
+#[map]
+static FLOW_CAP: Array<u64> = Array::with_max_entries(2, 0);
+
 #[map]
 static GLOBAL_STATS: PerCpuArray<GlobalState> = PerCpuArray::with_max_entries(1, 0);
 
@@ -270,6 +277,31 @@ fn hash_ipv4_flow(proto: u8, src_ip: u32, dst_ip: u32, sport: u16, dport: u16) -
         buf[12] = dport as u8;
     }
     hash_flow_scratch_buf()
+}
+
+/// Computes effective per-flow EDT rate from optional `FLOW_CAP` (used under multi-WAN so a
+/// single elephant flow stays within one WAN link's capacity) and active game/bulk scaling.
+#[inline(never)]
+fn effective_flow_rate(is_download: bool, global_rate: u64, scale_pct: u64) -> u64 {
+    let idx = if is_download { 0u32 } else { 1u32 };
+    let Some(p) = FLOW_CAP.get_ptr(idx) else {
+        return global_rate;
+    };
+    let mut cap = unsafe { core::ptr::read_volatile(p) };
+    if cap == 0 {
+        return global_rate;
+    }
+    if scale_pct < 100 {
+        cap = (cap * scale_pct) / 100;
+        if cap < 125_000 {
+            cap = 125_000;
+        }
+    }
+    if cap < global_rate {
+        cap
+    } else {
+        global_rate
+    }
 }
 
 /// Runs per-flow EDT virtual-clock check against `FLOW_CLOCK` before global cap enforcement.
@@ -915,6 +947,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         let game_active = game_prio_enabled != 0
             && last_game > 0
             && now.saturating_sub(last_game) < GAME_ACTIVE_WINDOW_NS;
+        let mut scale_pct: u64 = 100;
         if is_media {
             // Live-streaming flows stay outside P0 (zero game micro-jitter) while avoiding
             // bulk rate-squeezes and enjoying 2x EDT horizon so elephant downloads absorb drops first.
@@ -926,12 +959,13 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
             } else {
                 0u64
             };
-            let keep = 100u64.saturating_sub((reserve + extra_low).min(70));
-            global_rate = (global_rate * keep) / 100;
+            scale_pct = 100u64.saturating_sub((reserve + extra_low).min(70));
+            global_rate = (global_rate * scale_pct) / 100;
             if global_rate < 125_000 {
                 global_rate = 125_000;
             }
         } else if client_prio == PRIO_BULK_LOW {
+            scale_pct = 80;
             global_rate = (global_rate * 80) / 100;
         }
 
@@ -942,9 +976,11 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         };
 
         // 2b. Per-flow EDT isolation layer (non-P0): prevents a single elephant flow from
-        //     starving sibling flows before global ceiling enforcement.
+        //     starving sibling flows (or saturating a single WAN link under multi-WAN) before
+        //     global ceiling enforcement.
+        let flow_rate = effective_flow_rate(is_download, global_rate, scale_pct);
         let fhash = hash_ipv4_flow(proto, src_ip, dst_ip, sport, dport);
-        let flow_verdict = check_flow_edt(fhash, now, pkt_len, global_rate, eff_horizon);
+        let flow_verdict = check_flow_edt(fhash, now, pkt_len, flow_rate, eff_horizon);
         if flow_verdict == EDT_DROP {
             unsafe {
                 if is_download {

@@ -11,6 +11,7 @@ use qos_common::{
 };
 
 use crate::autorate::{AutoRateStatus, LatencySnapshot};
+use crate::mwan_sync::MwanSyncSnapshot;
 
 const HISTORY_CAP: usize = 60;
 
@@ -55,6 +56,7 @@ impl RateTracker {
         clients: &[(u32, ClientState)],
         lat: &LatencySnapshot,
         ar: &AutoRateStatus,
+        mwan: &MwanSyncSnapshot,
     ) -> (String, u64, u64) {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -245,7 +247,7 @@ impl RateTracker {
         }
         let _ = write!(
             out,
-            "],\"latency\":{{\"cur_ms\":{:.2},\"base_ms\":{:.2},\"delta_ms\":{:.2},\"jitter_ms\":{:.2},\"loss_pct\":{:.1},\"grade\":\"{}\",\"reflector\":\"{}\",\"samples\":{}}},\"autorate\":{{\"enabled\":{},\"state\":\"{}\",\"cur_dl_bps\":{},\"cur_ul_bps\":{},\"dl_min_bps\":{},\"dl_max_bps\":{},\"ul_min_bps\":{},\"ul_max_bps\":{},\"rtt_thresh_ms\":{:.1},\"adjustments\":{}}},\"clients\":[",
+            "],\"latency\":{{\"cur_ms\":{:.2},\"base_ms\":{:.2},\"delta_ms\":{:.2},\"jitter_ms\":{:.2},\"loss_pct\":{:.1},\"grade\":\"{}\",\"reflector\":\"{}\",\"samples\":{}}},\"autorate\":{{\"enabled\":{},\"state\":\"{}\",\"cur_dl_bps\":{},\"cur_ul_bps\":{},\"dl_min_bps\":{},\"dl_max_bps\":{},\"ul_min_bps\":{},\"ul_max_bps\":{},\"rtt_thresh_ms\":{:.1},\"adjustments\":{}}},\"mwan\":{{\"sync_enabled\":{},\"flow_cap_enabled\":{},\"detected\":{},\"mode\":\"{}\",\"healthy_wans\":{},\"configured_wans\":{},\"scale_factor\":{},\"base_dl_bps\":{},\"base_ul_bps\":{},\"flow_dl_bps\":{},\"flow_ul_bps\":{}}},\"clients\":[",
             lat.cur_ms,
             lat.base_ms,
             lat.delta_ms,
@@ -264,6 +266,17 @@ impl RateTracker {
             ar.ul_max_bps,
             ar.rtt_thresh_ms,
             ar.adjustments,
+            if mwan.sync_enabled { "true" } else { "false" },
+            if mwan.flow_cap_enabled { "true" } else { "false" },
+            if mwan.detected { "true" } else { "false" },
+            mwan.mode,
+            mwan.healthy_wans,
+            mwan.configured_wans,
+            mwan.scale_factor,
+            mwan.base_dl_bps,
+            mwan.base_ul_bps,
+            mwan.flow_dl_bps,
+            mwan.flow_ul_bps,
         );
 
         for (i, r) in rows.iter().take(64).enumerate() {

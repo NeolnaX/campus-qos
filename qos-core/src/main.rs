@@ -1,5 +1,6 @@
 mod autorate;
 mod ebpf_loader;
+mod mwan_sync;
 mod policy;
 mod stats_export;
 
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::autorate::{AutoRateController, LatencyProber};
 use crate::ebpf_loader::QosEbpfEngine;
+use crate::mwan_sync::poll_mwan_sync;
 use crate::policy::{load_policy_file, LoadedPolicy};
 use crate::stats_export::{write_atomic, RateTracker};
 
@@ -103,23 +105,35 @@ fn main() {
         eprintln!("[qos-core] warning: {e}; starting with default monitoring policy");
         LoadedPolicy::default()
     });
+    let mut base_dl_bps = cur_policy.global.dl_rate_bps;
+    let mut base_ul_bps = cur_policy.global.ul_rate_bps;
 
     let mut autorate = AutoRateController::new(cur_policy.autorate.clone());
+    let mut active_flow_cap = (0u64, 0u64);
     if cur_policy.autorate.enabled {
         let ar_st = autorate.status();
         cur_policy.global.dl_rate_bps = ar_st.cur_dl_bps;
         cur_policy.global.ul_rate_bps = ar_st.cur_ul_bps;
+    } else {
+        let snap = poll_mwan_sync(&cur_policy.mwan_sync, base_dl_bps, base_ul_bps, false);
+        cur_policy.global.dl_rate_bps = snap.scaled_dl_bps;
+        cur_policy.global.ul_rate_bps = snap.scaled_ul_bps;
+        active_flow_cap = (snap.flow_dl_bps, snap.flow_ul_bps);
     }
 
     let prober = LatencyProber::start(cur_policy.autorate.reflectors.clone(), Arc::clone(&probe_shutdown));
 
     let mut engine = match QosEbpfEngine::load_and_attach(&cli.ebpf_obj, &cli.iface, &cur_policy) {
-        Ok(eng) => {
+        Ok(mut eng) => {
+            let _ = eng.update_flow_cap(active_flow_cap.0, active_flow_cap.1);
             eprintln!(
-                "[qos-core] attached Aya eBPF TCX (ingress+egress) on {} (dl={} B/s, ul={} B/s, game_prio={}, ecn={}, autorate={}, clients={}, custom_ports={})",
+                "[qos-core] attached Aya eBPF clsact (ingress+egress) on {} (dl={} B/s, ul={} B/s, flow_cap={}/{}, mwan_sync={}, game_prio={}, ecn={}, autorate={}, clients={}, custom_ports={})",
                 eng.iface(),
                 cur_policy.global.dl_rate_bps,
                 cur_policy.global.ul_rate_bps,
+                active_flow_cap.0,
+                active_flow_cap.1,
+                cur_policy.mwan_sync.enabled,
                 cur_policy.global.game_prio_enabled,
                 cur_policy.global.ecn_enabled,
                 cur_policy.autorate.enabled,
@@ -143,19 +157,34 @@ fn main() {
         if RELOAD.swap(false, Ordering::SeqCst) {
             match load_policy_file(&cli.policy_path) {
                 Ok(mut new_pol) => {
+                    let new_base_dl = new_pol.global.dl_rate_bps;
+                    let new_base_ul = new_pol.global.ul_rate_bps;
                     prober.update_reflectors(new_pol.autorate.reflectors.clone());
                     autorate.reconfigure(new_pol.autorate.clone());
-                    if new_pol.autorate.enabled {
+                    let new_flow_cap = if new_pol.autorate.enabled {
                         let ar_st = autorate.status();
                         new_pol.global.dl_rate_bps = ar_st.cur_dl_bps;
                         new_pol.global.ul_rate_bps = ar_st.cur_ul_bps;
-                    }
+                        (0u64, 0u64)
+                    } else {
+                        let snap = poll_mwan_sync(&new_pol.mwan_sync, new_base_dl, new_base_ul, false);
+                        new_pol.global.dl_rate_bps = snap.scaled_dl_bps;
+                        new_pol.global.ul_rate_bps = snap.scaled_ul_bps;
+                        (snap.flow_dl_bps, snap.flow_ul_bps)
+                    };
                     match engine.apply_policy(&new_pol) {
                         Ok(()) => {
+                            let _ = engine.update_flow_cap(new_flow_cap.0, new_flow_cap.1);
+                            active_flow_cap = new_flow_cap;
+                            base_dl_bps = new_base_dl;
+                            base_ul_bps = new_base_ul;
                             eprintln!(
-                                "[qos-core] hot-reloaded BPF maps (dl={} B/s, ul={} B/s, game_prio={}, ecn={}, autorate={}, clients={}, custom_ports={})",
+                                "[qos-core] hot-reloaded BPF maps (dl={} B/s, ul={} B/s, flow_cap={}/{}, mwan_sync={}, game_prio={}, ecn={}, autorate={}, clients={}, custom_ports={})",
                                 new_pol.global.dl_rate_bps,
                                 new_pol.global.ul_rate_bps,
+                                active_flow_cap.0,
+                                active_flow_cap.1,
+                                new_pol.mwan_sync.enabled,
                                 new_pol.global.game_prio_enabled,
                                 new_pol.global.ecn_enabled,
                                 new_pol.autorate.enabled,
@@ -172,6 +201,49 @@ fn main() {
         }
 
         if last_export.elapsed() >= interval {
+            let mwan_snap = poll_mwan_sync(
+                &cur_policy.mwan_sync,
+                base_dl_bps,
+                base_ul_bps,
+                cur_policy.autorate.enabled,
+            );
+            if !cur_policy.autorate.enabled {
+                let mut changed = false;
+                if cur_policy.global.dl_rate_bps != mwan_snap.scaled_dl_bps
+                    || cur_policy.global.ul_rate_bps != mwan_snap.scaled_ul_bps
+                {
+                    cur_policy.global.dl_rate_bps = mwan_snap.scaled_dl_bps;
+                    cur_policy.global.ul_rate_bps = mwan_snap.scaled_ul_bps;
+                    if let Err(e) = engine.update_global_cfg(cur_policy.global) {
+                        eprintln!("[qos-core] mwan-sync GLOBAL_CFG update failed: {e}");
+                    } else {
+                        changed = true;
+                    }
+                }
+                let want_flow = (mwan_snap.flow_dl_bps, mwan_snap.flow_ul_bps);
+                if active_flow_cap != want_flow {
+                    if let Err(e) = engine.update_flow_cap(want_flow.0, want_flow.1) {
+                        eprintln!("[qos-core] mwan-sync FLOW_CAP update failed: {e}");
+                    } else {
+                        active_flow_cap = want_flow;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    eprintln!(
+                        "[qos-core] mwan-sync: mode={} healthy={}/{} scale=x{} -> global dl={} B/s ul={} B/s, per-flow cap={}/{} B/s",
+                        mwan_snap.mode,
+                        mwan_snap.healthy_wans,
+                        mwan_snap.configured_wans,
+                        mwan_snap.scale_factor,
+                        cur_policy.global.dl_rate_bps,
+                        cur_policy.global.ul_rate_bps,
+                        active_flow_cap.0,
+                        active_flow_cap.1
+                    );
+                }
+            }
+
             let gs = engine.read_global_state();
             let cs = engine.read_client_states();
             let lat = prober.snapshot();
@@ -186,6 +258,7 @@ fn main() {
                 &cs,
                 &lat,
                 &ar_before,
+                &mwan_snap,
             );
             if let Some(ref stats_path) = cli.stats_file {
                 let _ = write_atomic(stats_path, &json);

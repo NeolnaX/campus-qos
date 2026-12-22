@@ -81,7 +81,7 @@ _write_client_rule() {
 }
 
 qos_generate_policy() {
-	local enabled iface dl_mbps ul_mbps game_prio game_reserve burst_ms ecn game_ports
+	local enabled iface dl_mbps ul_mbps mwan_sync mwan_flow_cap game_prio game_reserve burst_ms ecn game_ports
 	local autorate dl_min dl_max ul_min ul_max rtt_thresh reflectors
 	local lan_ip lan_mask
 
@@ -90,6 +90,8 @@ qos_generate_policy() {
 	config_get iface main iface "br-lan"
 	config_get dl_mbps main dl_mbps "0"
 	config_get ul_mbps main ul_mbps "0"
+	config_get_bool mwan_sync main mwan_sync 0
+	config_get_bool mwan_flow_cap main mwan_flow_cap 1
 	config_get_bool game_prio main game_prio 1
 	config_get game_reserve main game_reserve_pct 15
 	config_get burst_ms main burst_ms 30
@@ -132,6 +134,8 @@ qos_generate_policy() {
 		printf 'lan_mask=%s\n' "$(_sanitize_line "$lan_mask")"
 		printf 'dl_mbps=%s\n' "$(_sanitize_line "$dl_mbps")"
 		printf 'ul_mbps=%s\n' "$(_sanitize_line "$ul_mbps")"
+		printf 'mwan_sync=%s\n' "$(_sanitize_uint "$mwan_sync")"
+		printf 'mwan_flow_cap=%s\n' "$(_sanitize_uint "$mwan_flow_cap")"
 		printf 'game_prio=%s\n' "$(_sanitize_uint "$game_prio")"
 		printf 'game_reserve_pct=%s\n' "$(_sanitize_uint "$game_reserve")"
 		printf 'burst_ms=%s\n' "$(_sanitize_uint "$burst_ms")"

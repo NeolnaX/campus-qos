@@ -82,7 +82,9 @@ const methods = {
 	apply_caps: {
 		args: {
 			dl_mbps: 0,
-			ul_mbps: 0
+			ul_mbps: 0,
+			mwan_sync: -1,
+			mwan_flow_cap: -1
 		},
 		call: function(req) {
 			let dl = +(req.args?.dl_mbps ?? 0);
@@ -96,9 +98,16 @@ const methods = {
 			u.set('campusqos', 'main', 'enabled', '1');
 			u.set('campusqos', 'main', 'dl_mbps', dl_s);
 			u.set('campusqos', 'main', 'ul_mbps', ul_s);
+			const ms = int(req.args?.mwan_sync ?? -1);
+			const mf = int(req.args?.mwan_flow_cap ?? -1);
+			if (ms == 0 || ms == 1) u.set('campusqos', 'main', 'mwan_sync', '' + ms);
+			if (mf == 0 || mf == 1) u.set('campusqos', 'main', 'mwan_flow_cap', '' + mf);
 			u.commit('campusqos');
 			system('/etc/init.d/campusqos reload >/dev/null 2>&1');
-			return { ok: true, dl_mbps: +dl_s, ul_mbps: +ul_s };
+			const out = { ok: true, dl_mbps: +dl_s, ul_mbps: +ul_s };
+			if (ms == 0 || ms == 1) out.mwan_sync = (ms == 1);
+			if (mf == 0 || mf == 1) out.mwan_flow_cap = (mf == 1);
+			return out;
 		}
 	},
 
@@ -120,9 +129,117 @@ const methods = {
 			u.load('campusqos');
 			const cur_dl = +(u.get('campusqos', 'main', 'dl_mbps') || '0');
 			const cur_ul = +(u.get('campusqos', 'main', 'ul_mbps') || '0');
+			const cur_mwan_sync = (u.get('campusqos', 'main', 'mwan_sync') == '1');
+
+			// Detect active CampusMWAN weighted multi-WAN for true parallel multi-line speedtest
+			let mwan_wans = [];
+			let mwan_mode = '';
+			const mw_raw = readfile('/tmp/campus-mwan/mwan_stats.json');
+			if (mw_raw) {
+				try {
+					const mw = json(mw_raw);
+					const diff = time() - int(mw?.ts ?? 0);
+					const age = (diff < 0) ? -diff : diff;
+					if (mw?.enabled === true && age <= 15) {
+						mwan_mode = '' + (mw.mode ?? '');
+						if (mwan_mode == 'weighted') {
+							for (let w in (mw.wans ?? [])) {
+								const dev = '' + (w?.dev ?? '');
+								if (w?.enabled === true && w?.up === true && match(dev, /^[A-Za-z0-9._-]{1,32}$/)) {
+									push(mwan_wans, { name: '' + (w.name ?? dev), dev });
+									if (length(mwan_wans) >= 8) break;
+								}
+							}
+						}
+					}
+				} catch (e) {}
+			}
+
+			if (length(mwan_wans) >= 2) {
+				for (let cand in urls) {
+					const sq_url = replace(cand.url, "'", "'\\''");
+					let sh_cmd = 'TMPD=$(mktemp -d /tmp/cq_st.XXXXXX); ';
+					for (let i = 0; i < length(mwan_wans); i++) {
+						const dev = mwan_wans[i].dev;
+						sh_cmd += `(curl -sS -L --interface '${dev}' --max-time 6 -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}' '${sq_url}' 2>/dev/null || echo '000 0 0 0') > "$TMPD/${i}" & `;
+					}
+					sh_cmd += 'wait; ';
+					for (let i = 0; i < length(mwan_wans); i++) {
+						sh_cmd += `printf '%d ' ${i}; cat "$TMPD/${i}"; echo ""; `;
+					}
+					sh_cmd += 'rm -rf "$TMPD"';
+
+					const p = popen(sh_cmd, 'r');
+					if (!p) continue;
+					const out = trim(p.read('all') || '');
+					p.close();
+
+					const wan_results = [];
+					let ok_cnt = 0;
+					let sum_mbps = 0.0;
+					let sum_bytes = 0;
+					let min_conn = 99999.0;
+
+					for (let line in split(out, '\n')) {
+						const parts = split(trim(line), /\s+/);
+						if (length(parts) < 5) continue;
+						const idx = int(parts[0]);
+						if (idx < 0 || idx >= length(mwan_wans)) continue;
+						const code = int(parts[1]);
+						const spd_bps = +parts[2];
+						const conn_ms = (+parts[3]) * 1000.0;
+						const bytes = +parts[4];
+						const ok = ((code == 200 || code == 206) && spd_bps > 10000 && bytes >= 65536);
+						const mbps = ok ? ((spd_bps * 8.0) / 1000000.0) : 0.0;
+						if (ok) {
+							ok_cnt++;
+							sum_mbps += mbps;
+							sum_bytes += int(bytes);
+							if (conn_ms > 0 && conn_ms < min_conn) min_conn = conn_ms;
+						}
+						push(wan_results, {
+							name: mwan_wans[idx].name,
+							dev: mwan_wans[idx].dev,
+							ok,
+							dl_mbps: +(sprintf('%.2f', mbps)),
+							connect_ms: +(sprintf('%.1f', conn_ms))
+						});
+					}
+
+					if (ok_cnt >= 1 && sum_mbps > 0.1) {
+						const per_wan_mbps = sum_mbps / ok_cnt;
+						const rec_per_dl = max(5, int(per_wan_mbps * 0.92 + 0.5));
+						const rec_agg_dl = max(5, int(sum_mbps * 0.92 + 0.5));
+						const rec_per_ul = max(5, int(rec_per_dl * 0.35 + 0.5));
+						const rec_agg_ul = max(10, int(rec_agg_dl * 0.35 + 0.5));
+						return {
+							ok: true,
+							mwan_multi: true,
+							mwan_mode,
+							healthy_wans: length(mwan_wans),
+							ok_wans: ok_cnt,
+							wans: wan_results,
+							source: cand.name,
+							dl_mbps: +(sprintf('%.2f', sum_mbps)),
+							per_wan_dl_mbps: +(sprintf('%.2f', per_wan_mbps)),
+							connect_ms: +(sprintf('%.1f', min_conn < 99999.0 ? min_conn : 0.0)),
+							bytes: sum_bytes,
+							rec_dl_mbps: rec_per_dl,
+							rec_ul_mbps: rec_per_ul,
+							rec_per_wan_dl_mbps: rec_per_dl,
+							rec_per_wan_ul_mbps: rec_per_ul,
+							rec_agg_dl_mbps: rec_agg_dl,
+							rec_agg_ul_mbps: rec_agg_ul,
+							existing_dl_cap: cur_dl,
+							existing_mwan_sync: cur_mwan_sync
+						};
+					}
+				}
+			}
 
 			for (let cand in urls) {
-				const p = popen(`curl -sS -L --max-time 6 -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}' '${cand.url}' 2>/dev/null`, 'r');
+				const sq_url = replace(cand.url, "'", "'\\''");
+				const p = popen(`curl -sS -L --max-time 6 -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}' '${sq_url}' 2>/dev/null`, 'r');
 				if (!p) continue;
 				const out = trim(p.read('all') || '');
 				p.close();
@@ -138,13 +255,15 @@ const methods = {
 					const rec_ul = cur_ul > 0 ? cur_ul : max(10, int(rec_dl * 0.35 + 0.5));
 					return {
 						ok: true,
+						mwan_multi: false,
 						source: cand.name,
 						dl_mbps: +(sprintf('%.2f', dl_mbps)),
 						connect_ms: +(sprintf('%.1f', conn_ms)),
 						bytes: int(bytes),
 						rec_dl_mbps: rec_dl,
 						rec_ul_mbps: rec_ul,
-						existing_dl_cap: cur_dl
+						existing_dl_cap: cur_dl,
+						existing_mwan_sync: cur_mwan_sync
 					};
 				}
 			}
