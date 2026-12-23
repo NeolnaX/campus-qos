@@ -54,6 +54,7 @@ pub struct NicInfo {
 pub struct IrqSample {
     pub irq: u32,
     pub kind: NicKind,
+    pub is_nss_queue: bool,
     pub counts: Vec<u64>,
 }
 
@@ -99,6 +100,7 @@ pub struct SysctlProfile {
 pub struct TunerSnapshot {
     pub cpus: usize,
     pub ram_mb: u64,
+    pub nss_active: bool,
     pub eth_nics: usize,
     pub wifi_nics: usize,
     pub profile: &'static str,
@@ -113,11 +115,13 @@ pub struct TunerSnapshot {
 pub struct AdaptiveTuner {
     cpus: Vec<usize>,
     ram_mb: u64,
+    nss_active: bool,
     sysctl_profile: SysctlProfile,
     nics: Vec<NicInfo>,
     irq_cpu_map: HashMap<u32, usize>,
     irq_kind_cpu: HashMap<NicKind, usize>,
     unmovable_irqs: HashSet<u32>,
+    locked_irqs: HashSet<u32>,
     prev_cpu_times: HashMap<usize, CpuTimes>,
     prev_irq_counts: HashMap<u32, Vec<u64>>,
     prev_poll_at: Option<Instant>,
@@ -299,7 +303,7 @@ pub fn classify_irq_desc(desc: &str, nic_names: &[(&str, NicKind)]) -> Option<Ni
     }
     for kw in [
         "ath11k", "ath10k", "ath9k", "mt79", "mt76", "wlan", "wifi", "iwlwifi", "rtw88",
-        "rtw89", "brcmfmac", "qca_wifi", "dp_rx", "wbm",
+        "rtw89", "brcmfmac", "qca_wifi", "dp_rx", "wbm", "rxdma2host", "ppdu-end", "reo2host",
     ] {
         if lower.contains(kw) {
             return Some(NicKind::Wifi);
@@ -359,7 +363,14 @@ pub fn parse_proc_interrupts(
         }
         let desc: String = tokens.collect::<Vec<_>>().join(" ");
         if let Some(kind) = classify_irq_desc(&desc, nic_names) {
-            out.push(IrqSample { irq, kind, counts });
+            let lower_desc = desc.to_ascii_lowercase();
+            let is_nss_queue = lower_desc.contains("nss_queue");
+            out.push(IrqSample {
+                irq,
+                kind,
+                is_nss_queue,
+                counts,
+            });
         }
     }
     out
@@ -367,8 +378,10 @@ pub fn parse_proc_interrupts(
 
 /// Topology-aware initial IRQ -> CPU assignment across arbitrary N online CPUs.
 ///
-/// - When both Ethernet and Wi-Fi IRQs exist and N >= 2, partitions CPUs into distinct
-///   wired vs wireless pools to avoid L1/L2 cache thrashing.
+/// - Qualcomm NSS data queues (`nss_queue0`, `nss_queue1`, ...) are ALWAYS spread 1-to-1
+///   round-robin across ALL online CPUs so hardware NSS RPS distributes work evenly.
+/// - For non-NSS IRQs, when both Ethernet and Wi-Fi IRQs exist and N >= 2, partitions CPUs
+///   into distinct wired vs wireless pools to avoid L1/L2 cache thrashing.
 /// - When only one class exists (e.g. wired-only router or x86 VM), spreads across ALL N CPUs.
 pub fn plan_initial_irqs(cpus: &[usize], irqs: &[IrqSample]) -> HashMap<u32, usize> {
     let mut plan = HashMap::new();
@@ -376,12 +389,22 @@ pub fn plan_initial_irqs(cpus: &[usize], irqs: &[IrqSample]) -> HashMap<u32, usi
         return plan;
     }
 
-    let eth_irqs: Vec<u32> = irqs
+    let nss_queues: Vec<u32> = irqs
+        .iter()
+        .filter(|i| i.is_nss_queue)
+        .map(|i| i.irq)
+        .collect();
+    for (idx, irq) in nss_queues.iter().enumerate() {
+        plan.insert(*irq, cpus[idx % cpus.len()]);
+    }
+
+    let rest: Vec<&IrqSample> = irqs.iter().filter(|i| !i.is_nss_queue).collect();
+    let eth_irqs: Vec<u32> = rest
         .iter()
         .filter(|i| i.kind == NicKind::Ethernet)
         .map(|i| i.irq)
         .collect();
-    let wifi_irqs: Vec<u32> = irqs
+    let wifi_irqs: Vec<u32> = rest
         .iter()
         .filter(|i| i.kind == NicKind::Wifi)
         .map(|i| i.irq)
@@ -398,14 +421,15 @@ pub fn plan_initial_irqs(cpus: &[usize], irqs: &[IrqSample]) -> HashMap<u32, usi
             plan.insert(*irq, wifi_pool[idx % wifi_pool.len()]);
         }
     } else {
-        for (idx, sample) in irqs.iter().enumerate() {
+        for (idx, sample) in rest.iter().enumerate() {
             plan.insert(sample.irq, cpus[idx % cpus.len()]);
         }
     }
     plan
 }
 
-/// Evaluates whether a hot CPU should shed its busiest network IRQ onto the coolest CPU.
+/// Evaluates whether a hot CPU should shed a movable network IRQ onto the coolest CPU,
+/// while refusing migrations that would collapse all active network IRQs onto one core.
 pub fn choose_irq_migration(
     loads: &[CpuLoad],
     irq_rates: &[(u32, usize, f64)], // (irq, dominant_cpu, irqs_per_sec)
@@ -431,10 +455,37 @@ pub fn choose_irq_migration(
         return None;
     }
 
+    // Track per-CPU active network IRQ count & aggregate rate to prevent collapsing
+    // separate hardware queues (e.g. nss_queue0 + nss_queue1) onto a single core.
+    let mut hot_active_cnt = 0usize;
+    let mut cool_active_cnt = 0usize;
+    let mut hot_total_rate = 0.0f64;
+    let mut cool_total_rate = 0.0f64;
+    for &(_, dom_cpu, rate) in irq_rates {
+        if rate < MIN_MIGRATE_IRQ_RATE * 0.5 {
+            continue;
+        }
+        if dom_cpu == hot.cpu_id {
+            hot_active_cnt += 1;
+            hot_total_rate += rate;
+        } else if dom_cpu == cool.cpu_id {
+            cool_active_cnt += 1;
+            cool_total_rate += rate;
+        }
+    }
+    // Never evacuate the ONLY active network IRQ off hot_cpu onto a cool_cpu that already
+    // handles an active network IRQ (would stack 100% of network IRQs on cool_cpu).
+    if hot_active_cnt <= 1 && cool_active_cnt >= 1 {
+        return None;
+    }
+
     let candidate = irq_rates
         .iter()
         .filter(|(irq, dom_cpu, rate)| {
-            *dom_cpu == hot.cpu_id && *rate >= MIN_MIGRATE_IRQ_RATE && !unmovable.contains(irq)
+            *dom_cpu == hot.cpu_id
+                && *rate >= MIN_MIGRATE_IRQ_RATE
+                && !unmovable.contains(irq)
+                && (cool_total_rate + *rate) <= hot_total_rate
         })
         .max_by(|a, b| a.2.total_cmp(&b.2))?;
 
@@ -556,10 +607,51 @@ fn discover_nics() -> Vec<NicInfo> {
     nics
 }
 
+fn detect_nss_offload() -> bool {
+    Path::new("/proc/sys/dev/nss").exists() || Path::new("/sys/kernel/debug/ecm").exists()
+}
+
+/// Clears stale software RPS/RFS masks on stacked virtual interfaces (`br-*`, `md*` macvlan,
+/// `pppoe-*`, etc.) so OpenWrt `packet-steering` never causes multi-layer cross-CPU IPI bounce.
+fn clear_virtual_iface_rps() {
+    let Ok(entries) = fs::read_dir("/sys/class/net") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        if name == "lo" {
+            continue;
+        }
+        let base = format!("/sys/class/net/{name}");
+        let is_wifi = Path::new(&format!("{base}/wireless")).exists()
+            || Path::new(&format!("{base}/phy80211")).exists();
+        let has_hw_dev = Path::new(&format!("{base}/device")).exists();
+        let is_phys_eth = has_hw_dev
+            || name.starts_with("eth")
+            || name.starts_with("lan")
+            || name.starts_with("wan");
+        let is_stacked_virtual = name.starts_with("br-")
+            || name.starts_with("md")
+            || name.starts_with("pppoe-")
+            || (!is_wifi && !is_phys_eth);
+        if !is_stacked_virtual {
+            continue;
+        }
+        let rx_q = count_queues(&name, "rx-");
+        for q in 0..rx_q {
+            write_sysfs(&format!("{base}/queues/rx-{q}/rps_cpus"), "0");
+            write_sysfs(&format!("{base}/queues/rx-{q}/rps_flow_cnt"), "0");
+        }
+    }
+}
+
 impl AdaptiveTuner {
     pub fn init() -> Self {
         let cpus = detect_online_cpus();
         let ram_mb = detect_ram_mb();
+        let nss_active = detect_nss_offload();
         let sysctl_profile = select_sysctl_profile(ram_mb, cpus.len());
         let nics = discover_nics();
         let now = Instant::now();
@@ -567,11 +659,13 @@ impl AdaptiveTuner {
         let mut tuner = Self {
             cpus,
             ram_mb,
+            nss_active,
             sysctl_profile,
             nics,
             irq_cpu_map: HashMap::new(),
             irq_kind_cpu: HashMap::new(),
             unmovable_irqs: HashSet::new(),
+            locked_irqs: HashSet::new(),
             prev_cpu_times: HashMap::new(),
             prev_irq_counts: HashMap::new(),
             prev_poll_at: None,
@@ -592,8 +686,13 @@ impl AdaptiveTuner {
         tuner.apply_budget_profile(BudgetProfile::LowLatency);
         tuner.apply_initial_irq_spread();
         tuner.apply_xps_steering();
-        // Start with RPS active on multi-core single-queue NICs; idle dwell will relax it if quiet.
-        if tuner.cpus.len() >= 2 {
+        clear_virtual_iface_rps();
+        // On Qualcomm NSS hardware, NSS already provides multi-queue hardware RPS across CPUs:
+        // keep software RPS disabled across all interfaces to prevent multi-layer IPI ping-pong.
+        if tuner.nss_active {
+            tuner.rps_active = false;
+            tuner.apply_rps_rfs(false);
+        } else if tuner.cpus.len() >= 2 {
             tuner.rps_active = true;
             tuner.apply_rps_rfs(true);
         }
@@ -604,9 +703,10 @@ impl AdaptiveTuner {
         let eth_cnt = tuner.nics.iter().filter(|n| n.kind == NicKind::Ethernet).count();
         let wifi_cnt = tuner.nics.iter().filter(|n| n.kind == NicKind::Wifi).count();
         eprintln!(
-            "[qos-core] adaptive-tuner ready: cpus={} ram={}MB nics(eth={},wifi={}) flow_entries={} profile={}",
+            "[qos-core] adaptive-tuner ready: cpus={} ram={}MB nss={} nics(eth={},wifi={}) flow_entries={} profile={}",
             tuner.cpus.len(),
             tuner.ram_mb,
+            tuner.nss_active,
             eth_cnt,
             wifi_cnt,
             tuner.sysctl_profile.rps_sock_flow_entries,
@@ -694,10 +794,21 @@ impl AdaptiveTuner {
             let pairs = self.nic_name_pairs();
             parse_proc_interrupts(&content, self.cpus.len(), &pairs)
         };
+        let nss_q_irqs: HashSet<u32> = irqs
+            .iter()
+            .filter(|i| i.is_nss_queue)
+            .map(|i| i.irq)
+            .collect();
+        if nss_q_irqs.len() >= self.cpus.len() {
+            self.nss_active = true;
+        }
         let kind_by_irq: HashMap<u32, NicKind> = irqs.iter().map(|i| (i.irq, i.kind)).collect();
         let plan = plan_initial_irqs(&self.cpus, &irqs);
         for (irq, cpu_id) in plan {
             if self.set_irq_cpu(irq, cpu_id) {
+                if nss_q_irqs.contains(&irq) {
+                    self.locked_irqs.insert(irq);
+                }
                 if let Some(&k) = kind_by_irq.get(&irq) {
                     self.irq_kind_cpu.entry(k).or_insert(cpu_id);
                 }
@@ -817,13 +928,21 @@ impl AdaptiveTuner {
             .unwrap_or(5.0);
         self.prev_poll_at = Some(now);
 
-        // 1. Periodic NIC topology rescan + self-healing RPS/XPS reconciliation
+        // 1. Periodic NIC topology rescan + self-healing RPS/XPS/NSS-IRQ reconciliation
         //    (picks up new macvlan/Wi-Fi interfaces and heals after netifd packet-steering resets)
         if now.duration_since(self.last_topo_scan) >= TOPO_RESCAN_INTERVAL {
             self.last_topo_scan = now;
             self.nics = discover_nics();
             self.apply_xps_steering();
-            self.apply_rps_rfs(self.rps_active);
+            clear_virtual_iface_rps();
+            if self.nss_active {
+                self.rps_active = false;
+                self.apply_rps_rfs(false);
+                // Re-enforce 1-to-1 NSS queue IRQ pinning in case another tool disturbed affinity
+                self.apply_initial_irq_spread();
+            } else {
+                self.apply_rps_rfs(self.rps_active);
+            }
         }
 
         // 2. Sample per-CPU busy% and softirq%
@@ -881,12 +1000,14 @@ impl AdaptiveTuner {
             }
         }
 
-        // 4. Adaptive RPS steering (enable under load; relax to 0 after 30s sustained idle to remove IPI jitter)
-        if self.cpus.len() >= 2 {
+        // 4. Adaptive RPS steering (skip completely on Qualcomm NSS hardware where NSS hardware
+        //    queues already spread traffic across CPUs; on non-NSS, relax to 0 after 30s idle)
+        if self.cpus.len() >= 2 && !self.nss_active {
             if !self.rps_active {
                 if total_pps >= RPS_ENTER_PPS || self.max_softirq_pct >= RPS_ENTER_SI_PCT {
                     self.rps_idle_since = None;
                     self.rps_active = true;
+                    clear_virtual_iface_rps();
                     self.apply_rps_rfs(true);
                 }
             } else if total_pps < RPS_EXIT_PPS && self.max_softirq_pct < RPS_EXIT_SI_PCT {
@@ -894,6 +1015,7 @@ impl AdaptiveTuner {
                 if now.duration_since(since) >= RPS_IDLE_DWELL {
                     self.rps_idle_since = None;
                     self.rps_active = false;
+                    clear_virtual_iface_rps();
                     self.apply_rps_rfs(false);
                 }
             } else {
@@ -943,8 +1065,10 @@ impl AdaptiveTuner {
                     .map(|t| now.duration_since(t) >= IRQ_MIGRATE_COOLDOWN)
                     .unwrap_or(true);
                 if cooldown_ok {
+                    let mut skip_irqs = self.unmovable_irqs.clone();
+                    skip_irqs.extend(self.locked_irqs.iter().copied());
                     if let Some((irq, from_cpu, to_cpu)) =
-                        choose_irq_migration(&loads, &irq_rates, &self.unmovable_irqs)
+                        choose_irq_migration(&loads, &irq_rates, &skip_irqs)
                     {
                         if self.set_irq_cpu(irq, to_cpu) {
                             self.last_irq_migrate = Some(now);
@@ -964,6 +1088,7 @@ impl AdaptiveTuner {
         TunerSnapshot {
             cpus: self.cpus.len(),
             ram_mb: self.ram_mb,
+            nss_active: self.nss_active,
             eth_nics: self.nics.iter().filter(|n| n.kind == NicKind::Ethernet).count(),
             wifi_nics: self.nics.iter().filter(|n| n.kind == NicKind::Wifi).count(),
             profile: self.budget_profile.as_str(),
@@ -1036,10 +1161,10 @@ cpu1 60 0 60 480 0 0 0 0 0 0
     #[test]
     fn test_plan_initial_irqs_adapts_to_topology() {
         let irqs_mixed = vec![
-            IrqSample { irq: 30, kind: NicKind::Ethernet, counts: vec![0, 0] },
-            IrqSample { irq: 31, kind: NicKind::Ethernet, counts: vec![0, 0] },
-            IrqSample { irq: 40, kind: NicKind::Wifi, counts: vec![0, 0] },
-            IrqSample { irq: 41, kind: NicKind::Wifi, counts: vec![0, 0] },
+            IrqSample { irq: 30, kind: NicKind::Ethernet, is_nss_queue: false, counts: vec![0, 0] },
+            IrqSample { irq: 31, kind: NicKind::Ethernet, is_nss_queue: false, counts: vec![0, 0] },
+            IrqSample { irq: 40, kind: NicKind::Wifi, is_nss_queue: false, counts: vec![0, 0] },
+            IrqSample { irq: 41, kind: NicKind::Wifi, is_nss_queue: false, counts: vec![0, 0] },
         ];
         // Dual-core with eth+wifi: eth -> CPU0, wifi -> CPU1
         let p2 = plan_initial_irqs(&[0, 1], &irqs_mixed);
@@ -1057,12 +1182,23 @@ cpu1 60 0 60 480 0 0 0 0 0 0
 
         // Dual-core wired-only: spreads eth queues across BOTH CPU0 and CPU1!
         let irqs_wired = vec![
-            IrqSample { irq: 30, kind: NicKind::Ethernet, counts: vec![0, 0] },
-            IrqSample { irq: 31, kind: NicKind::Ethernet, counts: vec![0, 0] },
+            IrqSample { irq: 30, kind: NicKind::Ethernet, is_nss_queue: false, counts: vec![0, 0] },
+            IrqSample { irq: 31, kind: NicKind::Ethernet, is_nss_queue: false, counts: vec![0, 0] },
         ];
         let p2_wired = plan_initial_irqs(&[0, 1], &irqs_wired);
         assert_eq!(p2_wired[&30], 0);
         assert_eq!(p2_wired[&31], 1);
+
+        // Dual-core IPQ5018 NSS + Wi-Fi: nss_queue0 -> CPU0, nss_queue1 -> CPU1 (NEVER collapsed!)
+        let irqs_nss = vec![
+            IrqSample { irq: 35, kind: NicKind::Ethernet, is_nss_queue: true, counts: vec![0, 0] },
+            IrqSample { irq: 36, kind: NicKind::Ethernet, is_nss_queue: true, counts: vec![0, 0] },
+            IrqSample { irq: 50, kind: NicKind::Wifi, is_nss_queue: false, counts: vec![0, 0] },
+        ];
+        let p2_nss = plan_initial_irqs(&[0, 1], &irqs_nss);
+        assert_eq!(p2_nss[&35], 0);
+        assert_eq!(p2_nss[&36], 1);
+        assert_eq!(p2_nss[&50], 1);
 
         // Single-core: no affinity changes planned
         assert!(plan_initial_irqs(&[0], &irqs_mixed).is_empty());
@@ -1082,13 +1218,22 @@ cpu1 60 0 60 480 0 0 0 0 0 0
             CpuLoad { cpu_id: 0, busy_pct: 82.0, softirq_pct: 62.0 },
             CpuLoad { cpu_id: 1, busy_pct: 22.0, softirq_pct: 8.0 },
         ];
-        // Migrates highest-rate IRQ (30) from hot CPU0 -> cool CPU1
+        // Both IRQs are on CPU0 while CPU1 has 0: migrates hottest IRQ (30) -> CPU1
         assert_eq!(choose_irq_migration(&skewed, &rates, &unmovable), Some((30, 0, 1)));
 
-        // Respects unmovable IRQs and falls back to next hottest IRQ (31)
+        // Respects unmovable/locked IRQs and falls back to next hottest IRQ (31)
         let mut skip = HashSet::new();
         skip.insert(30);
         assert_eq!(choose_irq_migration(&skewed, &rates, &skip), Some((31, 0, 1)));
+
+        // Anti-stacking guard: CPU0 already owns irq35 (5000/s) and CPU1 owns irq36 (4000/s);
+        // a brief CPU1 spike MUST NOT collapse irq36 onto CPU0!
+        let cpu1_spike = vec![
+            CpuLoad { cpu_id: 0, busy_pct: 20.0, softirq_pct: 10.0 },
+            CpuLoad { cpu_id: 1, busy_pct: 85.0, softirq_pct: 60.0 },
+        ];
+        let split_nss = vec![(35, 0, 5000.0), (36, 1, 4000.0)];
+        assert_eq!(choose_irq_migration(&cpu1_spike, &split_nss, &unmovable), None);
     }
 
     #[test]
@@ -1096,19 +1241,25 @@ cpu1 60 0 60 480 0 0 0 0 0 0
         let sample = "\
            CPU0       CPU1
   12:      1000        200   GICv2  12 Level     arch_timer
-  35:     45000        100   GICv2  35 Level     edma_rx_0
-  36:       500      38000   GICv2  36 Level     ath11k_dp_rx
+  35:     45000        100   GICv2  35 Level     nss_queue0
+  36:       500      38000   GICv2  36 Level     nss_queue1
+  50:      9000       1000   GICv2  50 Level     rxdma2host-destination-ring-mac1
+  52:      9000       1000   GICv2  52 Level     ppdu-end-interrupts-mac1
   42:      9000       1000   PCI-MSI 42 Edge     virtio1-input.0
   43:      9000       1000   PCI-MSI 43 Edge     virtio2-req.0
 ";
         let nics = vec![("eth0", NicKind::Ethernet), ("phy0-ap0", NicKind::Wifi)];
         let parsed = parse_proc_interrupts(sample, 2, &nics);
-        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.len(), 5);
         assert_eq!(parsed[0].irq, 35);
-        assert_eq!(parsed[0].kind, NicKind::Ethernet);
+        assert!(parsed[0].is_nss_queue);
         assert_eq!(parsed[1].irq, 36);
-        assert_eq!(parsed[1].kind, NicKind::Wifi);
-        assert_eq!(parsed[2].irq, 42);
-        assert_eq!(parsed[2].kind, NicKind::Ethernet);
+        assert!(parsed[1].is_nss_queue);
+        assert_eq!(parsed[2].irq, 50);
+        assert_eq!(parsed[2].kind, NicKind::Wifi);
+        assert_eq!(parsed[3].irq, 52);
+        assert_eq!(parsed[3].kind, NicKind::Wifi);
+        assert_eq!(parsed[4].irq, 42);
+        assert_eq!(parsed[4].kind, NicKind::Ethernet);
     }
 }

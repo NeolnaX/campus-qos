@@ -283,9 +283,10 @@ impl RateTracker {
         if let Some(tsnap) = tuner {
             let _ = write!(
                 out,
-                "\"tuner\":{{\"cpus\":{},\"ram_mb\":{},\"eth_nics\":{},\"wifi_nics\":{},\"profile\":\"{}\",\"netdev_budget\":{},\"netdev_budget_usecs\":{},\"rps_active\":{},\"max_cpu_pct\":{:.1},\"max_softirq_pct\":{:.1},\"irq_migrations\":{}}},",
+                "\"tuner\":{{\"cpus\":{},\"ram_mb\":{},\"nss\":{},\"eth_nics\":{},\"wifi_nics\":{},\"profile\":\"{}\",\"netdev_budget\":{},\"netdev_budget_usecs\":{},\"rps_active\":{},\"max_cpu_pct\":{:.1},\"max_softirq_pct\":{:.1},\"irq_migrations\":{}}},",
                 tsnap.cpus,
                 tsnap.ram_mb,
+                if tsnap.nss_active { "true" } else { "false" },
                 tsnap.eth_nics,
                 tsnap.wifi_nics,
                 tsnap.profile,
