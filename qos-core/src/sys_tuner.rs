@@ -410,7 +410,7 @@ pub fn plan_initial_irqs(cpus: &[usize], irqs: &[IrqSample]) -> HashMap<u32, usi
         .map(|i| i.irq)
         .collect();
 
-    if !eth_irqs.is_empty() && !wifi_irqs.is_empty() {
+    if !wifi_irqs.is_empty() && (!eth_irqs.is_empty() || !nss_queues.is_empty()) {
         let eth_cores = (cpus.len() / 2).max(1);
         let eth_pool = &cpus[..eth_cores];
         let wifi_pool = &cpus[eth_cores..];
