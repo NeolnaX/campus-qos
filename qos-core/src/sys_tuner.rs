@@ -739,6 +739,12 @@ impl AdaptiveTuner {
                 &p.rps_sock_flow_entries.to_string(),
             );
         }
+        // Upstream QCA NSS sysctl ships net.core.rps_default_mask=e (cores 1-3 for quad-core
+        // IPQ807x). On dual-core IPQ5018 (online mask 0x3), 0xe truncates to 0x2 (CPU1 only),
+        // pinning every newly created br-lan/macvlan/VAP queue onto CPU1. Clear it on <=2 core NSS.
+        if self.nss_active && self.cpus.len() <= 2 {
+            write_sysctl("net/core/rps_default_mask", "0");
+        }
     }
 
     fn apply_budget_profile(&mut self, profile: BudgetProfile) {
@@ -801,6 +807,9 @@ impl AdaptiveTuner {
             .collect();
         if nss_q_irqs.len() >= self.cpus.len() {
             self.nss_active = true;
+            if self.cpus.len() <= 2 {
+                write_sysctl("net/core/rps_default_mask", "0");
+            }
         }
         let kind_by_irq: HashMap<u32, NicKind> = irqs.iter().map(|i| (i.irq, i.kind)).collect();
         let plan = plan_initial_irqs(&self.cpus, &irqs);
