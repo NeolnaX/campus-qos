@@ -103,7 +103,7 @@ qos_generate_policy() {
 	config_get ul_min main ul_min_mbps "10"
 	config_get ul_max main ul_max_mbps "100"
 	config_get rtt_thresh main rtt_thresh_ms "15"
-	config_get reflectors main reflectors "223.5.5.5,119.29.29.29,114.114.114.114"
+	config_get reflectors main reflectors "223.5.5.5,119.29.29.29,223.6.6.6"
 
 	network_flush_cache
 	network_get_ipaddr lan_ip lan
@@ -182,7 +182,7 @@ start_service() {
 		--policy "$QOS_POLICY" \
 		--stats-file "$QOS_STATS" \
 		--stats-interval-ms 1000
-	procd_set_param respawn 3600 5 5
+	procd_set_param respawn 3600 10 0
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance

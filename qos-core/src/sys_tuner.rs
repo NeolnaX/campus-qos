@@ -506,6 +506,18 @@ fn write_sysctl(key_path: &str, val: &str) -> bool {
     fs::write(&full, format!("{val}\n")).is_ok()
 }
 
+fn write_sysctl_min_u32(key_path: &str, min_val: u32) -> bool {
+    let full = format!("/proc/sys/{key_path}");
+    if let Ok(cur) = fs::read_to_string(&full) {
+        if let Ok(cur_val) = cur.trim().parse::<u32>() {
+            if cur_val >= min_val {
+                return true;
+            }
+        }
+    }
+    fs::write(&full, format!("{min_val}\n")).is_ok()
+}
+
 fn write_sysfs(path: &str, val: &str) -> bool {
     if let Ok(cur) = fs::read_to_string(path) {
         if cur.trim().eq_ignore_ascii_case(val.trim()) {
@@ -608,7 +620,9 @@ fn discover_nics() -> Vec<NicInfo> {
 }
 
 fn detect_nss_offload() -> bool {
-    Path::new("/proc/sys/dev/nss").exists() || Path::new("/sys/kernel/debug/ecm").exists()
+    Path::new("/proc/sys/dev/nss").exists()
+        || Path::new("/sys/kernel/debug/ecm").exists()
+        || Path::new("/sys/module/qca_nss_drv").exists()
 }
 
 /// Clears stale software RPS/RFS masks on stacked virtual interfaces (`br-*`, `md*` macvlan,
@@ -720,7 +734,12 @@ impl AdaptiveTuner {
         write_sysctl("net/ipv4/tcp_wmem", p.tcp_wmem);
         write_sysctl("net/ipv4/tcp_orphan_retries", "5");
         write_sysctl("net/ipv4/tcp_tw_reuse", "1");
-        write_sysctl("net/core/netdev_max_backlog", &p.netdev_max_backlog.to_string());
+        let target_backlog = if self.nss_active {
+            p.netdev_max_backlog.max(4096)
+        } else {
+            p.netdev_max_backlog
+        };
+        write_sysctl_min_u32("net/core/netdev_max_backlog", target_backlog);
         write_sysctl("net/core/somaxconn", &p.somaxconn.to_string());
         write_sysctl("net/core/default_qdisc", "fq_codel");
         write_sysctl("net/core/dev_weight", "64");
@@ -938,13 +957,26 @@ impl AdaptiveTuner {
         self.prev_poll_at = Some(now);
 
         // 1. Periodic NIC topology rescan + self-healing RPS/XPS/NSS-IRQ reconciliation
-        //    (picks up new macvlan/Wi-Fi interfaces and heals after netifd packet-steering resets)
+        //    (picks up late-loaded NSS/ECM dataplanes, new macvlan/Wi-Fi interfaces, and heals packet-steering resets)
         if now.duration_since(self.last_topo_scan) >= TOPO_RESCAN_INTERVAL {
             self.last_topo_scan = now;
             self.nics = discover_nics();
+            if !self.nss_active && detect_nss_offload() {
+                self.nss_active = true;
+                if self.cpus.len() <= 2 {
+                    write_sysctl("net/core/rps_default_mask", "0");
+                }
+                write_sysctl_min_u32("net/core/netdev_max_backlog", 4096);
+                eprintln!(
+                    "[qos-core] adaptive-tuner: late NSS/ECM dataplane detected; switching to NSS mode (rps=off, nss_queue IRQs locked)"
+                );
+            }
             self.apply_xps_steering();
             clear_virtual_iface_rps();
             if self.nss_active {
+                if self.cpus.len() <= 2 {
+                    write_sysctl("net/core/rps_default_mask", "0");
+                }
                 self.rps_active = false;
                 self.apply_rps_rfs(false);
                 // Re-enforce 1-to-1 NSS queue IRQ pinning in case another tool disturbed affinity

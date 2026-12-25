@@ -28,7 +28,7 @@ impl Default for AutoRateConfig {
             reflectors: vec![
                 Ipv4Addr::new(223, 5, 5, 5),
                 Ipv4Addr::new(119, 29, 29, 29),
-                Ipv4Addr::new(114, 114, 114, 114),
+                Ipv4Addr::new(223, 6, 6, 6),
             ],
         }
     }
@@ -126,18 +126,6 @@ impl ProbeState {
     }
 
     fn snapshot(&self) -> LatencySnapshot {
-        let cur_ms = if self.recent_rtts.is_empty() {
-            0.0
-        } else {
-            let mut sorted: Vec<f64> = self.recent_rtts.iter().copied().collect();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            sorted[sorted.len() / 2]
-        };
-        let delta_ms = if self.base_ms > 0.0 && cur_ms > self.base_ms {
-            cur_ms - self.base_ms
-        } else {
-            0.0
-        };
         let total_ok = self.recent_ok.len();
         let failed = self.recent_ok.iter().filter(|&&ok| !ok).count();
         let loss_pct = if total_ok > 0 {
@@ -145,13 +133,31 @@ impl ProbeState {
         } else {
             0.0
         };
+        let all_recent_failed = total_ok > 0 && failed == total_ok;
+        let cur_ms = if all_recent_failed || self.recent_rtts.is_empty() {
+            0.0
+        } else {
+            let mut sorted: Vec<f64> = self.recent_rtts.iter().copied().collect();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            sorted[sorted.len() / 2]
+        };
+        let delta_ms = if !all_recent_failed && self.base_ms > 0.0 && cur_ms > self.base_ms {
+            cur_ms - self.base_ms
+        } else {
+            0.0
+        };
+        let grade = if all_recent_failed {
+            "N/A"
+        } else {
+            bufferbloat_grade(delta_ms, self.samples)
+        };
         LatencySnapshot {
             cur_ms,
             base_ms: self.base_ms,
             delta_ms,
             jitter_ms: self.jitter_ms,
             loss_pct,
-            grade: bufferbloat_grade(delta_ms, self.samples),
+            grade,
             reflector: self.last_reflector.clone(),
             samples: self.samples,
         }
@@ -190,6 +196,22 @@ fn probe_icmp_once(fd: libc::c_int, dst: Ipv4Addr, ident: u16, seq: u16) -> Opti
         s_addr: u32::from_ne_bytes(dst.octets()),
     };
 
+    let mut rbuf = [0u8; 256];
+    // Drain any stale ICMP replies queued during sleep so unrelated packets never cause false loss.
+    for _ in 0..64 {
+        let drained = unsafe {
+            libc::recv(
+                fd,
+                rbuf.as_mut_ptr() as *mut libc::c_void,
+                rbuf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if drained <= 0 {
+            break;
+        }
+    }
+
     let t0 = Instant::now();
     let sent = unsafe {
         libc::sendto(
@@ -206,9 +228,8 @@ fn probe_icmp_once(fd: libc::c_int, dst: Ipv4Addr, ident: u16, seq: u16) -> Opti
     }
 
     let deadline = Instant::now() + Duration::from_millis(250);
-    let mut rbuf = [0u8; 256];
     let mut recv_iters = 0u32;
-    while Instant::now() < deadline && recv_iters < 8 {
+    while Instant::now() < deadline && recv_iters < 64 {
         recv_iters += 1;
         let mut pfd = libc::pollfd {
             fd,
@@ -223,18 +244,26 @@ fn probe_icmp_once(fd: libc::c_int, dst: Ipv4Addr, ident: u16, seq: u16) -> Opti
         if rc <= 0 || (pfd.revents & libc::POLLIN) == 0 {
             break;
         }
+        let mut from: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut from_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
         let n = unsafe {
-            libc::recv(
+            libc::recvfrom(
                 fd,
                 rbuf.as_mut_ptr() as *mut libc::c_void,
                 rbuf.len(),
                 libc::MSG_DONTWAIT,
+                &mut from as *mut libc::sockaddr_in as *mut libc::sockaddr,
+                &mut from_len,
             )
         };
         if n <= 0 {
             break;
         }
         if n < 28 {
+            continue;
+        }
+        let src_ip = Ipv4Addr::from(u32::from_be(from.sin_addr.s_addr));
+        if src_ip != dst {
             continue;
         }
         let n = n as usize;
@@ -283,26 +312,54 @@ impl LatencyProber {
                     eprintln!("[qos-core] warning: ICMP raw socket unavailable; latency probe disabled");
                     return;
                 }
+                // Filter kernel raw socket to deliver ONLY ICMP Echo Reply (type 0) packets,
+                // preventing unrelated ICMP Unreachable/TimeExceeded traffic from flooding the buffer.
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    const ICMP_FILTER: libc::c_int = 1;
+                    let filter_mask: u32 = !(1u32 << 0);
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_RAW,
+                        ICMP_FILTER,
+                        &filter_mask as *const u32 as *const libc::c_void,
+                        std::mem::size_of::<u32>() as libc::socklen_t,
+                    );
+                }
                 let ident = (std::process::id() & 0xffff) as u16;
                 let mut seq: u16 = 1;
                 let mut idx: usize = 0;
 
                 while !shutdown.load(Ordering::Relaxed) {
-                    let target = {
+                    let list: Vec<Ipv4Addr> = {
                         let g = ref_bg.lock().unwrap_or_else(|p| p.into_inner());
-                        if g.is_empty() {
-                            None
-                        } else {
-                            let ip = g[idx % g.len()];
-                            idx = idx.wrapping_add(1);
-                            Some(ip)
-                        }
+                        g.clone()
                     };
-                    if let Some(ip) = target {
-                        let rtt = probe_icmp_once(fd, ip, ident, seq);
-                        seq = seq.wrapping_add(1);
+                    if !list.is_empty() {
+                        let start = idx % list.len();
+                        idx = idx.wrapping_add(1);
+                        let mut hit: Option<(f64, Ipv4Addr)> = None;
+                        let mut last_ip = list[start];
+                        // Fail over across reflectors within a single tick so one ICMP-rate-limited
+                        // or dead reflector (e.g. legacy 114.114.114.114) never produces false loss.
+                        for offset in 0..list.len() {
+                            let ip = list[(start + offset) % list.len()];
+                            last_ip = ip;
+                            let rtt = probe_icmp_once(fd, ip, ident, seq);
+                            seq = seq.wrapping_add(1);
+                            if let Some(ms) = rtt {
+                                hit = Some((ms, ip));
+                                break;
+                            }
+                            if shutdown.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
                         if let Ok(mut st) = st_bg.lock() {
-                            st.record_sample(rtt, ip);
+                            match hit {
+                                Some((ms, ip)) => st.record_sample(Some(ms), ip),
+                                None => st.record_sample(None, last_ip),
+                            }
                         }
                     }
                     // 500ms cadence when AutoRate is active; 3000ms telemetry cadence otherwise
@@ -529,5 +586,28 @@ mod tests {
         assert_eq!(bufferbloat_grade(22.0, 5), "B");
         assert_eq!(bufferbloat_grade(45.0, 5), "C");
         assert_eq!(bufferbloat_grade(90.0, 5), "D");
+    }
+
+    #[test]
+    fn total_recent_loss_reports_na_instead_of_stale_rtt() {
+        let mut st = ProbeState::default();
+        let ip = Ipv4Addr::new(223, 5, 5, 5);
+        st.record_sample(Some(7.17), ip);
+        assert_eq!(st.snapshot().grade, "A+");
+        // 20 consecutive failures roll the single old success out of the loss window
+        for _ in 0..20 {
+            st.record_sample(None, ip);
+        }
+        let snap = st.snapshot();
+        assert_eq!(snap.loss_pct, 100.0);
+        assert_eq!(snap.cur_ms, 0.0);
+        assert_eq!(snap.delta_ms, 0.0);
+        assert_eq!(snap.grade, "N/A");
+        // Recovery immediately restores valid RTT & grade
+        st.record_sample(Some(8.0), ip);
+        let rec = st.snapshot();
+        assert!(rec.loss_pct < 100.0);
+        assert!(rec.cur_ms > 0.0);
+        assert_ne!(rec.grade, "N/A");
     }
 }
