@@ -9,7 +9,12 @@ PKG_RELEASE:=1
 PKG_MAINTAINER:=NeolnaX
 PKG_LICENSE:=MIT
 
-PKG_BUILD_DEPENDS:=rust/host
+ifneq ($(wildcard $(INCLUDE_DIR)/rust-package.mk),)
+  RUST_PKG_MK:=$(INCLUDE_DIR)/rust-package.mk
+else
+  PKG_BUILD_DEPENDS:=rust/host
+  RUST_PKG_MK:=$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
+endif
 PKG_BUILD_PARALLEL:=1
 
 # Keep eBPF ELF relocatable maps/symbols intact for Aya loader; strip qos-core via Cargo.
@@ -19,7 +24,12 @@ STRIP:=:
 QOS_SRC_DIR:=$(abspath $(CURDIR)/../..)
 
 include $(INCLUDE_DIR)/package.mk
-include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
+include $(RUST_PKG_MK)
+
+ifneq ($(wildcard $(INCLUDE_DIR)/rust-package.mk),)
+  # Local workspace source (no pre-generated vendor tarball): allow Cargo crate fetch
+  CARGO_PKG_ARGS:=$(if $(filter 1,$(strip $(RUST_PKG_LOCKED))),--locked)
+endif
 
 CARGO_PKG_CONFIG_VARS += CARGO_PROFILE_RELEASE_STRIP=symbols
 
@@ -29,7 +39,7 @@ define Package/campus-qos
   SUBMENU:=Routing and Redirection
   TITLE:=Zero-overhead Rust + Aya eBPF TCX QoS & Gaming Accelerator
   URL:=https://github.com/NeolnaX/campus-qos
-  DEPENDS:=$(RUST_ARCH_DEPENDS) +kmod-sched-core +kmod-sched-bpf
+  DEPENDS:=$(or $(RUST_PKG_DEPENDS),$(RUST_ARCH_DEPENDS)) +kmod-sched-core +kmod-sched-bpf
 endef
 
 define Package/campus-qos/description
